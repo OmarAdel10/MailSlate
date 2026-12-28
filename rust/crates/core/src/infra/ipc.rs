@@ -376,6 +376,50 @@ impl Client {
         .await
     }
 
+    /// Saves a composer draft as an outbox `save_draft` op; replies with
+    /// `{ id: n }` (M4 F5.4).
+    pub async fn save_draft(
+        &mut self,
+        account_id: i64,
+        subject: &str,
+        body: &str,
+        to: &[String],
+        cc: &[String],
+        bcc: &[String],
+    ) -> Result<Value, BridgeError> {
+        self.request(
+            methods::SAVE_DRAFT,
+            json!({
+                "account_id": account_id,
+                "subject": subject,
+                "body": body,
+                "to": to,
+                "cc": cc,
+                "bcc": bcc,
+            }),
+        )
+        .await
+    }
+
+    /// Lists one account's drafts newest-first; replies with
+    /// `{ drafts: [...] }` (M4 F5.4).
+    pub async fn list_drafts(&mut self, account_id: i64) -> Result<Value, BridgeError> {
+        self.request(methods::LIST_DRAFTS, json!({ "account_id": account_id }))
+            .await
+    }
+
+    /// Loads one draft by id; replies with the draft payload or `{}`
+    /// when absent (M4 F5.4).
+    pub async fn load_draft(&mut self, id: i64) -> Result<Value, BridgeError> {
+        self.request(methods::LOAD_DRAFT, json!({ "id": id })).await
+    }
+
+    /// Deletes one draft by id; replies with `{ ok: true }` (M4 F5.4).
+    pub async fn delete_draft(&mut self, id: i64) -> Result<Value, BridgeError> {
+        self.request(methods::DELETE_DRAFT, json!({ "id": id }))
+            .await
+    }
+
     /// Overrides the per-request timeout; tests use short values.
     #[cfg(test)]
     pub(crate) fn with_request_timeout(mut self, timeout: Duration) -> Self {

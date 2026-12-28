@@ -47,6 +47,11 @@ class FakeRustLibApi extends RustLibApi {
   ImapDraft? lastTestDraft;
   String? lastTestPassword;
 
+  /// Draft API state.
+  DraftPayload? lastSaveDraft;
+  List<DraftSummary> draftsList = const [];
+  DraftPayload? loadDraftResult;
+
   /// Whether abort-oauth-account was called.
   bool abortCalled = false;
 
@@ -73,6 +78,9 @@ class FakeRustLibApi extends RustLibApi {
     lastRemoveId = null;
     lastTestDraft = null;
     lastTestPassword = null;
+    lastSaveDraft = null;
+    draftsList = const [];
+    loadDraftResult = null;
     abortCalled = false;
     pingCalls = 0;
     eventStream = const Stream<AppEvent>.empty();
@@ -336,6 +344,44 @@ class FakeRustLibApi extends RustLibApi {
     return pingResult ??
         const PingInfo(protocolVersion: 1, daemonVersion: '0.0.0-test');
   }
+
+  @override
+  Future<PlatformInt64> crateApiDraftsSaveDraft({
+    required PlatformInt64 accountId,
+    required String subject,
+    required String body,
+    required List<String> to,
+    required List<String> cc,
+    required List<String> bcc,
+  }) async {
+    lastSaveDraft = DraftPayload(
+      id: 42,
+      accountId: accountId,
+      subject: subject,
+      body: body,
+      to: List.from(to),
+      cc: List.from(cc),
+      bcc: List.from(bcc),
+    );
+    return 42;
+  }
+
+  @override
+  Future<List<DraftSummary>> crateApiDraftsListDrafts({
+    required PlatformInt64 accountId,
+  }) async {
+    return draftsList;
+  }
+
+  @override
+  Future<DraftPayload?> crateApiDraftsLoadDraft({
+    required PlatformInt64 id,
+  }) async {
+    return loadDraftResult;
+  }
+
+  @override
+  Future<void> crateApiDraftsDeleteDraft({required PlatformInt64 id}) async {}
 }
 
 void main() {

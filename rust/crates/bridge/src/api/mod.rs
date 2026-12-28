@@ -4,6 +4,7 @@
 //! a Dart function in `lib/src/rust/` after codegen.
 
 pub mod accounts;
+pub mod drafts;
 pub mod mailbox;
 pub mod reader;
 pub mod search;

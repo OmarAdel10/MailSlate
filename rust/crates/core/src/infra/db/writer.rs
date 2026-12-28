@@ -171,6 +171,20 @@ pub enum WriteOp {
     /// batch of message upserts; counters must match the locations.
     #[allow(dead_code)]
     ThreadCountersRecompute { account_id: i64 },
+
+    /// Pushes one outbox op (send / save_draft / ...). The outbox
+    /// drain (ST4) replays pending ops; the composer pushes save_draft
+    /// on every autosave and send on submit (PRD F5.4/F5.6).
+    OutboxPush {
+        account_id: i64,
+        kind: String,
+        payload_json: String,
+        target_message_id: Option<i64>,
+        target_thread_id: Option<i64>,
+    },
+
+    /// Deletes one outbox row by id (draft discard).
+    OutboxDelete { id: i64 },
 }
 
 /// Handle for enqueueing writes; `Drop` closes the channel first
@@ -700,6 +714,35 @@ fn flush_batch(conn: &mut Connection, batch: &[WriteOp], on_error: &dyn Fn(Strin
                     rusqlite::params![account_id],
                 ) {
                     on_error(format!("thread counters recompute failed: {err}"))
+                }
+            }
+            WriteOp::OutboxPush {
+                account_id,
+                kind,
+                payload_json,
+                target_message_id,
+                target_thread_id,
+            } => {
+                if let Err(err) = tx.execute(
+                    "INSERT INTO outbox(
+                        account_id, kind, payload_json,
+                        target_message_id, target_thread_id,
+                        created_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, unixepoch())",
+                    rusqlite::params![
+                        account_id,
+                        kind,
+                        payload_json,
+                        target_message_id,
+                        target_thread_id,
+                    ],
+                ) {
+                    on_error(format!("outbox push failed: {err}"));
+                }
+            }
+            WriteOp::OutboxDelete { id } => {
+                if let Err(err) = tx.execute("DELETE FROM outbox WHERE id = ?1", [id]) {
+                    on_error(format!("outbox delete failed: {err}"));
                 }
             }
             WriteOp::Flush(ack) => {

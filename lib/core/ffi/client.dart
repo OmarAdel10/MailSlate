@@ -1,5 +1,6 @@
 import 'package:mailslate/core/failures/failures.dart';
 import 'package:mailslate/src/rust/api/accounts.dart' as rust_accounts;
+import 'package:mailslate/src/rust/api/drafts.dart' as rust_drafts;
 import 'package:mailslate/src/rust/api/search.dart' as rust_search;
 import 'package:mailslate/src/rust/api/system.dart' as rust;
 import 'package:mailslate/src/rust/frb_generated.dart';
@@ -13,6 +14,8 @@ export 'package:mailslate/src/rust/api/accounts.dart'
         ImapDraft;
 export 'package:mailslate/src/rust/api/search.dart'
     show SearchHit, SearchResult;
+export 'package:mailslate/src/rust/api/drafts.dart'
+    show DraftPayload, DraftSummary;
 export 'package:mailslate/src/rust/api/system.dart'
     show
         AppEvent,
@@ -159,6 +162,38 @@ class FfiClient {
     required int accountId,
     required String query,
   }) => _guard(() => rust_search.search(accountId: accountId, query: query));
+
+  /// Saves a composer draft as an outbox `save_draft` op (PRD F5.4).
+  /// Returns the outbox row id so the composer can resume it later.
+  Future<int> saveDraft({
+    required int accountId,
+    required String subject,
+    required String body,
+    required List<String> to,
+    required List<String> cc,
+    required List<String> bcc,
+  }) => _guard(
+    () => rust_drafts.saveDraft(
+      accountId: accountId,
+      subject: subject,
+      body: body,
+      to: to,
+      cc: cc,
+      bcc: bcc,
+    ),
+  );
+
+  /// Lists one account's drafts newest-first (PRD F5.4).
+  Future<List<rust_drafts.DraftSummary>> listDrafts({required int accountId}) =>
+      _guard(() => rust_drafts.listDrafts(accountId: accountId));
+
+  /// Loads one draft by id, or null when it does not exist (PRD F5.4).
+  Future<rust_drafts.DraftPayload?> loadDraft({required int id}) =>
+      _guard(() => rust_drafts.loadDraft(id: id));
+
+  /// Deletes one draft by id (PRD F5.4).
+  Future<void> deleteDraft({required int id}) =>
+      _guard(() => rust_drafts.deleteDraft(id: id));
 
   Future<T> _guard<T>(Future<T> Function() call) async {
     try {

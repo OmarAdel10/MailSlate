@@ -1,4 +1,5 @@
 pub mod accounts;
+pub mod drafts;
 pub mod events;
 pub mod mailbox;
 pub mod reader;

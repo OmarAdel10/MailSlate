@@ -7,6 +7,7 @@
 // ignore_for_file: argument_type_not_assignable
 
 import 'api/accounts.dart';
+import 'api/drafts.dart';
 import 'api/mailbox.dart';
 import 'api/reader.dart';
 import 'api/search.dart';
@@ -59,6 +60,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   AccountPatch dco_decode_box_autoadd_account_patch(dynamic raw);
 
   @protected
+  DraftPayload dco_decode_box_autoadd_draft_payload(dynamic raw);
+
+  @protected
   PlatformInt64 dco_decode_box_autoadd_i_64(dynamic raw);
 
   @protected
@@ -83,6 +87,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   DaemonStatus dco_decode_daemon_status(dynamic raw);
 
   @protected
+  DraftPayload dco_decode_draft_payload(dynamic raw);
+
+  @protected
+  DraftSummary dco_decode_draft_summary(dynamic raw);
+
+  @protected
   int dco_decode_i_32(dynamic raw);
 
   @protected
@@ -92,10 +102,16 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   ImapDraft dco_decode_imap_draft(dynamic raw);
 
   @protected
+  List<String> dco_decode_list_String(dynamic raw);
+
+  @protected
   List<AccountSummary> dco_decode_list_account_summary(dynamic raw);
 
   @protected
   List<AttachmentSummary> dco_decode_list_attachment_summary(dynamic raw);
+
+  @protected
+  List<DraftSummary> dco_decode_list_draft_summary(dynamic raw);
 
   @protected
   List<MailboxSummary> dco_decode_list_mailbox_summary(dynamic raw);
@@ -129,6 +145,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   String? dco_decode_opt_String(dynamic raw);
+
+  @protected
+  DraftPayload? dco_decode_opt_box_autoadd_draft_payload(dynamic raw);
 
   @protected
   PlatformInt64? dco_decode_opt_box_autoadd_i_64(dynamic raw);
@@ -204,6 +223,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  DraftPayload sse_decode_box_autoadd_draft_payload(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   PlatformInt64 sse_decode_box_autoadd_i_64(SseDeserializer deserializer);
 
   @protected
@@ -228,6 +252,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   DaemonStatus sse_decode_daemon_status(SseDeserializer deserializer);
 
   @protected
+  DraftPayload sse_decode_draft_payload(SseDeserializer deserializer);
+
+  @protected
+  DraftSummary sse_decode_draft_summary(SseDeserializer deserializer);
+
+  @protected
   int sse_decode_i_32(SseDeserializer deserializer);
 
   @protected
@@ -237,12 +267,20 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   ImapDraft sse_decode_imap_draft(SseDeserializer deserializer);
 
   @protected
+  List<String> sse_decode_list_String(SseDeserializer deserializer);
+
+  @protected
   List<AccountSummary> sse_decode_list_account_summary(
     SseDeserializer deserializer,
   );
 
   @protected
   List<AttachmentSummary> sse_decode_list_attachment_summary(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<DraftSummary> sse_decode_list_draft_summary(
     SseDeserializer deserializer,
   );
 
@@ -284,6 +322,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   String? sse_decode_opt_String(SseDeserializer deserializer);
+
+  @protected
+  DraftPayload? sse_decode_opt_box_autoadd_draft_payload(
+    SseDeserializer deserializer,
+  );
 
   @protected
   PlatformInt64? sse_decode_opt_box_autoadd_i_64(SseDeserializer deserializer);
@@ -375,6 +418,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_box_autoadd_draft_payload(
+    DraftPayload self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_box_autoadd_i_64(
     PlatformInt64 self,
     SseSerializer serializer,
@@ -411,6 +460,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_daemon_status(DaemonStatus self, SseSerializer serializer);
 
   @protected
+  void sse_encode_draft_payload(DraftPayload self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_draft_summary(DraftSummary self, SseSerializer serializer);
+
+  @protected
   void sse_encode_i_32(int self, SseSerializer serializer);
 
   @protected
@@ -418,6 +473,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_imap_draft(ImapDraft self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_list_String(List<String> self, SseSerializer serializer);
 
   @protected
   void sse_encode_list_account_summary(
@@ -428,6 +486,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_list_attachment_summary(
     List<AttachmentSummary> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_draft_summary(
+    List<DraftSummary> self,
     SseSerializer serializer,
   );
 
@@ -481,6 +545,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_opt_String(String? self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_opt_box_autoadd_draft_payload(
+    DraftPayload? self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_opt_box_autoadd_i_64(

@@ -83,3 +83,19 @@ pub const GET_ATTACHMENTS: &str = "get_attachments";
 /// Marks a message as read or unread (M3 F3.4); the daemon replies
 /// with `{ ok: true }`.
 pub const MARK_READ: &str = "mark_read";
+
+/// Saves a composer draft (M4 F5.4); the daemon replies with
+/// `{ id: n }` where `n` is the outbox row id.
+pub const SAVE_DRAFT: &str = "save_draft";
+
+/// Lists one account's drafts newest-first (M4 F5.4); the daemon
+/// replies with `{ drafts: [...] }`.
+pub const LIST_DRAFTS: &str = "list_drafts";
+
+/// Loads one draft by id (M4 F5.4); the daemon replies with the draft
+/// payload or `{}` when absent.
+pub const LOAD_DRAFT: &str = "load_draft";
+
+/// Deletes one draft by id (M4 F5.4); the daemon replies with
+/// `{ ok: true }`.
+pub const DELETE_DRAFT: &str = "delete_draft";

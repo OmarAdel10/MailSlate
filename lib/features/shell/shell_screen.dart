@@ -12,6 +12,7 @@ import 'package:mailslate/features/accounts/account_colors.dart';
 import 'package:mailslate/features/accounts/account_settings_dialog.dart';
 import 'package:mailslate/features/accounts/accounts_bloc.dart';
 import 'package:mailslate/features/accounts/wizard/account_wizard_screen.dart';
+import 'package:mailslate/features/compose/compose_screen.dart';
 import 'package:mailslate/features/search/search_bloc.dart';
 import 'package:mailslate/features/search/search_screen.dart';
 
@@ -91,6 +92,7 @@ class _ShellView extends StatefulWidget {
 class _ShellViewState extends State<_ShellView> {
   MailView _selectedView = MailView.inbox;
   bool _searchActive = false;
+  bool _composing = false;
 
   void _openSearch() {
     if (!_searchActive) {
@@ -102,6 +104,14 @@ class _ShellViewState extends State<_ShellView> {
     if (_searchActive) {
       setState(() => _searchActive = false);
     }
+  }
+
+  void _openComposer({int? draftId}) {
+    setState(() => _composing = true);
+  }
+
+  void _closeComposer() {
+    setState(() => _composing = false);
   }
 
   @override
@@ -116,6 +126,7 @@ class _ShellViewState extends State<_ShellView> {
         const SingleActivator(LogicalKeyboardKey.keyF, control: true):
             _openSearch,
         const SingleActivator(LogicalKeyboardKey.keyF, meta: true): _openSearch,
+        const SingleActivator(LogicalKeyboardKey.keyC): _openComposer,
         const SingleActivator(LogicalKeyboardKey.escape): _closeSearch,
       },
       child: Focus(
@@ -136,6 +147,7 @@ class _ShellViewState extends State<_ShellView> {
                     _Toolbar(
                       key: const Key('shell-toolbar'),
                       onSearch: () => setState(() => _searchActive = true),
+                      onCompose: _openComposer,
                     ),
                     Divider(height: 1, thickness: 1, color: tokens.hairline),
                     const _UnavailableBanner(),
@@ -164,8 +176,13 @@ class _ShellViewState extends State<_ShellView> {
                             thickness: 1,
                             color: tokens.hairline,
                           ),
-                          const Expanded(
-                            child: _ReaderPane(key: Key('shell-reader')),
+                          Expanded(
+                            child: _composing
+                                ? ComposeScreen(
+                                    key: const Key('shell-compose-screen'),
+                                    onClose: _closeComposer,
+                                  )
+                                : _ReaderPane(key: Key('shell-reader')),
                           ),
                         ],
                       ),
@@ -413,9 +430,10 @@ class _AddAccountItem extends StatelessWidget {
 }
 
 class _Toolbar extends StatelessWidget {
-  const _Toolbar({super.key, this.onSearch});
+  const _Toolbar({super.key, this.onSearch, this.onCompose});
 
   final VoidCallback? onSearch;
+  final VoidCallback? onCompose;
 
   @override
   Widget build(BuildContext context) {
@@ -433,6 +451,12 @@ class _Toolbar extends StatelessWidget {
             icon: const Icon(Symbols.search, size: 18),
             tooltip: 'Search (Cmd/Ctrl+F)',
             onPressed: onSearch,
+          ),
+          IconButton(
+            key: const Key('shell-compose'),
+            icon: const Icon(Symbols.edit, size: 18),
+            tooltip: 'New message (c)',
+            onPressed: onCompose,
           ),
           const _RefreshButton(),
         ],

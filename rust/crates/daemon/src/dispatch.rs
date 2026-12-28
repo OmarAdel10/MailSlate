@@ -7,6 +7,9 @@ use mailslate_core::domain::accounts::{
     AccountPatch, AuthKind, ImapAccountDraft, PENDING_ACCOUNT_ID, Security, add_imap_account,
     add_oauth_account, get_account_connections, get_accounts, remove_account, update_account,
 };
+use mailslate_core::domain::drafts::{
+    DraftPayload, delete_draft, list_drafts, load_draft, save_draft,
+};
 use mailslate_core::domain::mailbox::list_mailboxes;
 use mailslate_core::domain::reader::{get_attachments, get_message, get_message_body, mark_read};
 use mailslate_core::domain::search::search;
@@ -130,6 +133,10 @@ pub fn dispatch(
         methods::GET_MESSAGE_BODY => get_message_body_dispatch(ctx, params).map(Dispatched::Reply),
         methods::GET_ATTACHMENTS => get_attachments_dispatch(ctx, params).map(Dispatched::Reply),
         methods::MARK_READ => mark_read_dispatch(ctx, params).map(Dispatched::Reply),
+        methods::SAVE_DRAFT => save_draft_dispatch(ctx, params).map(Dispatched::Reply),
+        methods::LIST_DRAFTS => list_drafts_dispatch(ctx, params).map(Dispatched::Reply),
+        methods::LOAD_DRAFT => load_draft_dispatch(ctx, params).map(Dispatched::Reply),
+        methods::DELETE_DRAFT => delete_draft_dispatch(ctx, params).map(Dispatched::Reply),
         other => Err(BridgeError::new(
             ErrorKind::NotFound,
             format!("unknown method: {other}"),
@@ -990,6 +997,97 @@ fn mark_read_dispatch(ctx: &DispatchCtx, params: &Value) -> Result<Value, Bridge
     Ok(json!({ "ok": true, "updated": result }))
 }
 
+/// Saves a composer draft as an outbox `save_draft` op; replies with
+/// the outbox row id so the composer can resume it later (PRD F5.4).
+fn save_draft_dispatch(ctx: &DispatchCtx, params: &Value) -> Result<Value, BridgeError> {
+    let account_id = account_id(params)?;
+    let subject = string(required(params, "subject")?, "subject")?;
+    let body = string(required(params, "body")?, "body")?;
+    let to = string_array(required(params, "to")?, "to")?;
+    let cc = string_array(required(params, "cc")?, "cc")?;
+    let bcc = string_array(required(params, "bcc")?, "bcc")?;
+    let db_path = ctx.db_path.clone();
+    let id = blocking(move || {
+        let conn = mailslate_core::infra::db::open_rw(&db_path)
+            .map_err(|err| BridgeError::new(ErrorKind::Storage, format!("open rw: {err}")))?;
+        save_draft(
+            &ctx.writer,
+            &conn,
+            &DraftPayload {
+                account_id,
+                subject,
+                body,
+                to,
+                cc,
+                bcc,
+            },
+        )
+        .map_err(|err| BridgeError::new(ErrorKind::Storage, format!("save_draft: {err}")))
+    })?;
+    Ok(json!({ "id": id }))
+}
+
+/// Lists one account's drafts newest-first (PRD F5.4).
+fn list_drafts_dispatch(ctx: &DispatchCtx, params: &Value) -> Result<Value, BridgeError> {
+    let account_id = account_id(params)?;
+    let drafts = blocking(|| {
+        let conn = ctx
+            .reader
+            .acquire()
+            .map_err(|err| BridgeError::new(ErrorKind::Internal, format!("read pool: {err}")))?;
+        list_drafts(&conn, account_id)
+            .map_err(|err| BridgeError::new(ErrorKind::Storage, format!("list_drafts: {err}")))
+    })?;
+    let items: Vec<Value> = drafts
+        .into_iter()
+        .map(|d| json!({ "id": d.id, "account_id": d.account_id, "subject": d.subject, "updated_at": d.updated_at }))
+        .collect();
+    Ok(json!({ "drafts": items, "total": items.len() }))
+}
+
+/// Loads one draft by id; replies with the draft payload or `{}` when
+/// absent (PRD F5.4).
+fn load_draft_dispatch(ctx: &DispatchCtx, params: &Value) -> Result<Value, BridgeError> {
+    let id = required(params, "id")?
+        .as_i64()
+        .ok_or_else(|| validation("id must be an integer"))?;
+    let draft = blocking(|| {
+        let conn = ctx
+            .reader
+            .acquire()
+            .map_err(|err| BridgeError::new(ErrorKind::Internal, format!("read pool: {err}")))?;
+        load_draft(&conn, id)
+            .map_err(|err| BridgeError::new(ErrorKind::Storage, format!("load_draft: {err}")))
+    })?;
+    match draft {
+        Some(d) => Ok(json!({
+            "id": d.id,
+            "account_id": d.account_id,
+            "subject": d.subject,
+            "body": d.body,
+            "to": d.to,
+            "cc": d.cc,
+            "bcc": d.bcc,
+        })),
+        None => Ok(json!({})),
+    }
+}
+
+/// Deletes one draft by id (PRD F5.4).
+fn delete_draft_dispatch(ctx: &DispatchCtx, params: &Value) -> Result<Value, BridgeError> {
+    let id = required(params, "id")?
+        .as_i64()
+        .ok_or_else(|| validation("id must be an integer"))?;
+    let db_path = ctx.db_path.clone();
+    blocking(move || {
+        let conn = mailslate_core::infra::db::open_rw(&db_path)
+            .map_err(|err| BridgeError::new(ErrorKind::Storage, format!("open rw: {err}")))?;
+        delete_draft(&ctx.writer, &conn, id)
+            .map_err(|err| BridgeError::new(ErrorKind::Storage, format!("delete_draft: {err}")))
+    })?;
+    Ok(json!({ "ok": true }))
+}
+
 /// Lists one account's mailboxes: parse account_id + optional cursor,
 /// call `list_mailboxes`, reply with mailboxes + total.
 fn get_mailboxes_dispatch(ctx: &DispatchCtx, params: &Value) -> Result<Value, BridgeError> {
@@ -1058,6 +1156,18 @@ fn optional(params: &Value, key: &str) -> Result<Option<String>, BridgeError> {
         Some(Value::String(value)) => Ok(Some(value.clone())),
         Some(_) => Err(validation(format!("{key} must be a string"))),
     }
+}
+
+fn string_array(params: &Value, key: &str) -> Result<Vec<String>, BridgeError> {
+    params
+        .get(key)
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .ok_or_else(|| validation(format!("missing string array field: {key}")))
 }
 
 fn port(params: &Value, key: &str) -> Result<u16, BridgeError> {

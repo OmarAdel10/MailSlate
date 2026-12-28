@@ -1,0 +1,333 @@
+//! Draft domain: save, load, list, and delete message drafts through
+//! the outbox (ARCHITECTURE §1: daemon owns all writes; the GUI never
+//! touches the DB). Drafts are outbox entries of kind `save_draft`
+//! whose `payload_json` carries the composed message (PRD F5.4).
+
+use serde_json::{Value, json};
+
+use crate::infra::db::writer::{WriteError, WriteOp, WriterActor};
+use rusqlite::OptionalExtension;
+
+/// One stored draft: everything the composer needs to resume.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Draft {
+    pub id: i64,
+    pub account_id: i64,
+    pub subject: String,
+    pub body: String,
+    pub to: Vec<String>,
+    pub cc: Vec<String>,
+    pub bcc: Vec<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// Lightweight list entry for the drafts sidebar row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DraftSummary {
+    pub id: i64,
+    pub account_id: i64,
+    pub subject: String,
+    pub updated_at: i64,
+}
+
+/// Input for [`save_draft`]: the composed message as the user left it.
+#[derive(Debug, Clone)]
+pub struct DraftPayload {
+    pub account_id: i64,
+    pub subject: String,
+    pub body: String,
+    pub to: Vec<String>,
+    pub cc: Vec<String>,
+    pub bcc: Vec<String>,
+}
+
+/// Draft domain error.
+#[derive(Debug, thiserror::Error)]
+pub enum DraftError {
+    #[error("writer failed: {0}")]
+    Writer(#[from] WriteError),
+    #[error("database error: {0}")]
+    Db(#[from] rusqlite::Error),
+    #[error("draft not found: {0}")]
+    NotFound(i64),
+    #[error("draft payload is malformed: {0}")]
+    Malformed(String),
+}
+
+/// Pushes a draft as an outbox `save_draft` op and returns the
+/// outbox row id. The id is claimed before insert (MAX(id)+1 among this
+/// account's save_draft rows) so no read-after-write across connections
+/// is needed. Durable on return.
+pub fn save_draft(
+    writer: &WriterActor,
+    conn: &rusqlite::Connection,
+    payload: &DraftPayload,
+) -> Result<i64, DraftError> {
+    let next_id: i64 = conn.query_row(
+        "SELECT COALESCE(MAX(id), 0) + 1 FROM outbox
+         WHERE account_id = ?1 AND kind = 'save_draft'",
+        rusqlite::params![payload.account_id],
+        |row| row.get(0),
+    )?;
+    writer.enqueue(WriteOp::OutboxPush {
+        account_id: payload.account_id,
+        kind: "save_draft".to_string(),
+        payload_json: serde_json::to_string(&json!({
+            "id": next_id,
+            "account_id": payload.account_id,
+            "subject": payload.subject,
+            "body": payload.body,
+            "to": payload.to,
+            "cc": payload.cc,
+            "bcc": payload.bcc,
+        }))
+        .map_err(|err| DraftError::Malformed(err.to_string()))?,
+        target_message_id: None,
+        target_thread_id: None,
+    })?;
+    writer.flush()?;
+    Ok(next_id)
+}
+
+/// Lists drafts for `account_id`, newest first (by outbox id).
+pub fn list_drafts(
+    conn: &rusqlite::Connection,
+    account_id: i64,
+) -> rusqlite::Result<Vec<DraftSummary>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, payload_json
+         FROM outbox
+         WHERE account_id = ?1 AND kind = 'save_draft'
+         ORDER BY id DESC",
+    )?;
+    let rows = stmt.query_map(rusqlite::params![account_id], |row| {
+        let id: i64 = row.get(0)?;
+        let payload_str: String = row.get(1)?;
+        let payload: Value = serde_json::from_str(&payload_str).map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
+        })?;
+        Ok(DraftSummary {
+            id,
+            account_id,
+            subject: payload
+                .get("subject")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            updated_at: id,
+        })
+    })?;
+    rows.collect()
+}
+
+/// Loads one draft by id, or None when it does not exist.
+pub fn load_draft(conn: &rusqlite::Connection, id: i64) -> rusqlite::Result<Option<Draft>> {
+    let row = conn
+        .prepare(
+            "SELECT account_id, payload_json
+             FROM outbox
+             WHERE id = ?1 AND kind = 'save_draft'",
+        )?
+        .query_row(rusqlite::params![id], |row| {
+            let account_id: i64 = row.get(0)?;
+            let payload_str: String = row.get(1)?;
+            let payload: Value = serde_json::from_str(&payload_str).map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    0,
+                    rusqlite::types::Type::Text,
+                    Box::new(e),
+                )
+            })?;
+            Ok((account_id, payload))
+        })
+        .optional()?;
+
+    let Some((account_id, payload)) = row else {
+        return Ok(None);
+    };
+
+    let get_strings = |key: &str| {
+        payload
+            .get(key)
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+
+    Ok(Some(Draft {
+        id,
+        account_id,
+        subject: payload
+            .get("subject")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        body: payload
+            .get("body")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        to: get_strings("to"),
+        cc: get_strings("cc"),
+        bcc: get_strings("bcc"),
+        created_at: id,
+        updated_at: id,
+    }))
+}
+
+/// Deletes a draft by id. Returns [`DraftError::NotFound`] when absent.
+pub fn delete_draft(
+    writer: &WriterActor,
+    conn: &rusqlite::Connection,
+    id: i64,
+) -> Result<(), DraftError> {
+    let exists: bool = conn.query_row(
+        "SELECT COUNT(*) > 0 FROM outbox WHERE id = ?1 AND kind = 'save_draft'",
+        rusqlite::params![id],
+        |row| row.get(0),
+    )?;
+    if !exists {
+        return Err(DraftError::NotFound(id));
+    }
+    writer.enqueue(WriteOp::OutboxDelete { id })?;
+    writer.flush()?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::infra::db::{DB_FILE_NAME, migrations, open_readonly, open_rw};
+    use tempfile::tempdir;
+
+    fn migrated_dir() -> tempfile::TempDir {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join(DB_FILE_NAME);
+        let mut conn = open_rw(&path).expect("open");
+        migrations::run(&mut conn).expect("migrate");
+        // Seed an account so outbox FK constraints are satisfied.
+        conn.execute(
+            "INSERT INTO accounts(
+                id, display_name, email, provider, imap_host, imap_port,
+                imap_security, smtp_host, smtp_port, smtp_security,
+                auth_type, created_at
+             ) VALUES (?1, 'Seed', 'seed@example.com', 'imap',
+                'imap.example.com', 993, 'tls',
+                'smtp.example.com', 465, 'tls', 'password', 0)",
+            [1],
+        )
+        .expect("seed account");
+        drop(conn);
+        dir
+    }
+
+    #[test]
+    fn save_then_load_round_trip() {
+        let dir = migrated_dir();
+        let db_path = dir.path().join(DB_FILE_NAME);
+        let writer = WriterActor::spawn(db_path.as_path());
+        let conn = open_readonly(&db_path).expect("open");
+
+        let id = save_draft(
+            &writer,
+            &conn,
+            &DraftPayload {
+                account_id: 1,
+                subject: "Hello".to_string(),
+                body: "Body text".to_string(),
+                to: vec!["alice@example.com".to_string()],
+                cc: vec!["bob@example.com".to_string()],
+                bcc: vec![],
+            },
+        )
+        .expect("save draft");
+
+        let loaded = load_draft(&conn, id)
+            .expect("load draft")
+            .expect("draft exists");
+        assert_eq!(loaded.subject, "Hello");
+        assert_eq!(loaded.body, "Body text");
+        assert_eq!(loaded.to, vec!["alice@example.com"]);
+        assert_eq!(loaded.cc, vec!["bob@example.com"]);
+        assert_eq!(loaded.bcc, Vec::<String>::new());
+    }
+
+    #[test]
+    fn list_drafts_newest_first() {
+        let dir = migrated_dir();
+        let db_path = dir.path().join(DB_FILE_NAME);
+        let writer = WriterActor::spawn(db_path.as_path());
+        let conn = open_readonly(&db_path).expect("open");
+
+        save_draft(
+            &writer,
+            &conn,
+            &DraftPayload {
+                account_id: 1,
+                subject: "First".to_string(),
+                body: "a".to_string(),
+                to: vec![],
+                cc: vec![],
+                bcc: vec![],
+            },
+        )
+        .expect("save 1");
+        save_draft(
+            &writer,
+            &conn,
+            &DraftPayload {
+                account_id: 1,
+                subject: "Second".to_string(),
+                body: "b".to_string(),
+                to: vec![],
+                cc: vec![],
+                bcc: vec![],
+            },
+        )
+        .expect("save 2");
+
+        let drafts = list_drafts(&conn, 1).expect("list drafts");
+        assert_eq!(drafts.len(), 2);
+        assert_eq!(drafts[0].subject, "Second");
+        assert_eq!(drafts[1].subject, "First");
+    }
+
+    #[test]
+    fn delete_draft_removes_row() {
+        let dir = migrated_dir();
+        let db_path = dir.path().join(DB_FILE_NAME);
+        let writer = WriterActor::spawn(db_path.as_path());
+        let conn = open_readonly(&db_path).expect("open");
+
+        let id = save_draft(
+            &writer,
+            &conn,
+            &DraftPayload {
+                account_id: 1,
+                subject: "To delete".to_string(),
+                body: "x".to_string(),
+                to: vec![],
+                cc: vec![],
+                bcc: vec![],
+            },
+        )
+        .expect("save draft");
+
+        delete_draft(&writer, &conn, id).expect("delete draft");
+        assert!(load_draft(&conn, id).expect("load after delete").is_none());
+    }
+
+    #[test]
+    fn delete_missing_draft_errors() {
+        let dir = migrated_dir();
+        let db_path = dir.path().join(DB_FILE_NAME);
+        let writer = WriterActor::spawn(db_path.as_path());
+        let conn = open_readonly(&db_path).expect("open");
+        assert!(delete_draft(&writer, &conn, 999).is_err());
+    }
+}
