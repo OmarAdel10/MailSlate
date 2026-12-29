@@ -19,6 +19,8 @@ async fn connect() -> Result<Client, DaemonError> {
 
 /// Saves a composer draft as an outbox `save_draft` op; replies with the
 /// outbox row id so the composer can resume it later (PRD F5.4).
+/// When `draft_id` is `Some`, the update is scoped to that existing row
+/// and the writer verifies ownership (IDOR guard).
 pub async fn save_draft(
     account_id: i64,
     subject: String,
@@ -26,10 +28,11 @@ pub async fn save_draft(
     to: Vec<String>,
     cc: Vec<String>,
     bcc: Vec<String>,
+    draft_id: Option<i64>,
 ) -> Result<i64, DaemonError> {
     let mut client = connect().await?;
     let reply = client
-        .save_draft(account_id, &subject, &body, &to, &cc, &bcc)
+        .save_draft(account_id, &subject, &body, &to, &cc, &bcc, draft_id)
         .await
         .map_err(DaemonError::from)?;
     reply
@@ -288,6 +291,7 @@ mod tests {
             vec![],
             vec![],
             vec![],
+            None,
         )
         .await
         .expect("save draft");

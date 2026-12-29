@@ -1006,6 +1006,7 @@ fn save_draft_dispatch(ctx: &DispatchCtx, params: &Value) -> Result<Value, Bridg
     let to = string_array(required(params, "to")?, "to")?;
     let cc = string_array(required(params, "cc")?, "cc")?;
     let bcc = string_array(required(params, "bcc")?, "bcc")?;
+    let draft_id = params.get("draft_id").and_then(Value::as_i64);
 
     // Size / count caps (DoS guard): reject oversized payloads before
     // they reach the writer (F4).
@@ -1026,6 +1027,24 @@ fn save_draft_dispatch(ctx: &DispatchCtx, params: &Value) -> Result<Value, Bridg
         }
     }
 
+    // Verify the account row exists before enqueuing the write —
+    // rejects writes to non-existent accounts (Fix #3, IDOR guard).
+    let account_exists: bool = blocking(|| {
+        let conn = ctx
+            .reader
+            .acquire()
+            .map_err(|err| BridgeError::new(ErrorKind::Internal, format!("read pool: {err}")))?;
+        conn.query_row(
+            "SELECT COUNT(*) > 0 FROM accounts WHERE id = ?1",
+            rusqlite::params![account_id],
+            |row| row.get(0),
+        )
+        .map_err(|err| BridgeError::new(ErrorKind::Storage, format!("account exists check: {err}")))
+    })?;
+    if !account_exists {
+        return Err(validation(format!("account {account_id} does not exist")));
+    }
+
     let payload = DraftPayload {
         account_id,
         subject,
@@ -1035,7 +1054,7 @@ fn save_draft_dispatch(ctx: &DispatchCtx, params: &Value) -> Result<Value, Bridg
         bcc,
     };
     let id = blocking(move || {
-        save_draft(&ctx.writer, &payload)
+        save_draft(&ctx.writer, &payload, draft_id)
             .map_err(|err| BridgeError::new(ErrorKind::Storage, format!("save_draft: {err}")))
     })?;
     Ok(json!({ "id": id }))
@@ -1094,11 +1113,8 @@ fn delete_draft_dispatch(ctx: &DispatchCtx, params: &Value) -> Result<Value, Bri
     let id = required(params, "id")?
         .as_i64()
         .ok_or_else(|| validation("id must be an integer"))?;
-    let db_path = ctx.db_path.clone();
     blocking(move || {
-        let conn = mailslate_core::infra::db::open_rw(&db_path)
-            .map_err(|err| BridgeError::new(ErrorKind::Storage, format!("open rw: {err}")))?;
-        delete_draft(&ctx.writer, &conn, account_id, id)
+        delete_draft(&ctx.writer, account_id, id)
             .map_err(|err| BridgeError::new(ErrorKind::Storage, format!("delete_draft: {err}")))
     })?;
     Ok(json!({ "ok": true }))

@@ -32,6 +32,10 @@ class _ComposeScreenState extends State<ComposeScreen> {
   final _ccController = TextEditingController();
   final _bccController = TextEditingController();
 
+  /// True while a discard op is in flight; used to close the composer
+  /// only after the delete confirms (Fix #12).
+  bool _discarding = false;
+
   @override
   void initState() {
     super.initState();
@@ -85,6 +89,14 @@ class _ComposeScreenState extends State<ComposeScreen> {
               ),
             );
             _bloc.add(const ComposeFieldChanged(clearDiscardFailure: true));
+            _discarding = false;
+          }
+          // Close the composer only after the delete confirms (Fix #12).
+          if (_discarding &&
+              state.discardFailure == null &&
+              state.pendingDraftId == null) {
+            _discarding = false;
+            widget.onClose?.call();
           }
           // NOTE: do NOT auto-close on sendQueued in ST3 — the actual SMTP
           // send (and close) lands in ST4. sendQueued just marks the draft
@@ -263,8 +275,10 @@ class _ComposeScreenState extends State<ComposeScreen> {
   }
 
   void _discard() {
+    _discarding = true;
     _bloc.add(const ComposeDiscardRequested());
-    widget.onClose?.call();
+    // Do NOT call onClose here — wait for the bloc to confirm the delete
+    // succeeded (discard-success path), then close in the listener below.
   }
 }
 

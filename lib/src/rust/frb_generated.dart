@@ -178,6 +178,7 @@ abstract class RustLibApi extends BaseApi {
     required List<String> to,
     required List<String> cc,
     required List<String> bcc,
+    PlatformInt64? draftId,
   });
 
   Future<SearchResult> crateApiSearchSearch({
@@ -875,6 +876,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     required List<String> to,
     required List<String> cc,
     required List<String> bcc,
+    PlatformInt64? draftId,
   }) {
     return handler.executeNormal(
       NormalTask(
@@ -886,6 +888,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           sse_encode_list_String(to, serializer);
           sse_encode_list_String(cc, serializer);
           sse_encode_list_String(bcc, serializer);
+          sse_encode_opt_box_autoadd_i_64(draftId, serializer);
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
@@ -898,7 +901,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           decodeErrorData: sse_decode_daemon_error,
         ),
         constMeta: kCrateApiDraftsSaveDraftConstMeta,
-        argValues: [accountId, subject, body, to, cc, bcc],
+        argValues: [accountId, subject, body, to, cc, bcc, draftId],
         apiImpl: this,
       ),
     );
@@ -906,7 +909,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
 
   TaskConstMeta get kCrateApiDraftsSaveDraftConstMeta => const TaskConstMeta(
     debugName: "save_draft",
-    argNames: ["accountId", "subject", "body", "to", "cc", "bcc"],
+    argNames: ["accountId", "subject", "body", "to", "cc", "bcc", "draftId"],
   );
 
   @override

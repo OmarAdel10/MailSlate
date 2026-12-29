@@ -377,7 +377,9 @@ impl Client {
     }
 
     /// Saves a composer draft as an outbox `save_draft` op; replies with
-    /// `{ id: n }` (M4 F5.4).
+    /// `{ id: n }` (M4 F5.4). When `draft_id` is `Some`, the update is
+    /// scoped to that existing row with an ownership check.
+    #[allow(clippy::too_many_arguments)]
     pub async fn save_draft(
         &mut self,
         account_id: i64,
@@ -386,6 +388,7 @@ impl Client {
         to: &[String],
         cc: &[String],
         bcc: &[String],
+        draft_id: Option<i64>,
     ) -> Result<Value, BridgeError> {
         self.request(
             methods::SAVE_DRAFT,
@@ -396,6 +399,7 @@ impl Client {
                 "to": to,
                 "cc": cc,
                 "bcc": bcc,
+                "draft_id": draft_id,
             }),
         )
         .await

@@ -51,6 +51,11 @@ class FakeRustLibApi extends RustLibApi {
   DraftPayload? lastSaveDraft;
   List<DraftSummary> draftsList = const [];
   DraftPayload? loadDraftResult;
+  int? lastListDraftsAccountId;
+  int? lastLoadDraftAccountId;
+  int? lastLoadDraftId;
+  int? lastDeleteDraftAccountId;
+  int? lastDeleteDraftId;
 
   /// Whether abort-oauth-account was called.
   bool abortCalled = false;
@@ -81,6 +86,11 @@ class FakeRustLibApi extends RustLibApi {
     lastSaveDraft = null;
     draftsList = const [];
     loadDraftResult = null;
+    lastListDraftsAccountId = null;
+    lastLoadDraftAccountId = null;
+    lastLoadDraftId = null;
+    lastDeleteDraftAccountId = null;
+    lastDeleteDraftId = null;
     abortCalled = false;
     pingCalls = 0;
     eventStream = const Stream<AppEvent>.empty();
@@ -353,9 +363,10 @@ class FakeRustLibApi extends RustLibApi {
     required List<String> to,
     required List<String> cc,
     required List<String> bcc,
+    PlatformInt64? draftId,
   }) async {
     lastSaveDraft = DraftPayload(
-      id: 42,
+      id: draftId ?? 42,
       accountId: accountId,
       subject: subject,
       body: body,
@@ -370,6 +381,7 @@ class FakeRustLibApi extends RustLibApi {
   Future<List<DraftSummary>> crateApiDraftsListDrafts({
     required PlatformInt64 accountId,
   }) async {
+    lastListDraftsAccountId = accountId;
     return draftsList;
   }
 
@@ -378,6 +390,8 @@ class FakeRustLibApi extends RustLibApi {
     required PlatformInt64 accountId,
     required PlatformInt64 id,
   }) async {
+    lastLoadDraftAccountId = accountId;
+    lastLoadDraftId = id;
     return loadDraftResult;
   }
 
@@ -385,7 +399,10 @@ class FakeRustLibApi extends RustLibApi {
   Future<void> crateApiDraftsDeleteDraft({
     required PlatformInt64 accountId,
     required PlatformInt64 id,
-  }) async {}
+  }) async {
+    lastDeleteDraftAccountId = accountId;
+    lastDeleteDraftId = id;
+  }
 }
 
 void main() {
@@ -688,5 +705,76 @@ void main() {
         ),
       ),
     );
+  });
+
+  test('saveDraft forwards fields and returns row id', () async {
+    final id = await const FfiClient().saveDraft(
+      accountId: 1,
+      subject: 'Hi',
+      body: 'body',
+      to: const ['alice@example.com'],
+      cc: const [],
+      bcc: const [],
+    );
+    expect(id, 42);
+    expect(api.lastSaveDraft?.accountId, 1);
+    expect(api.lastSaveDraft?.subject, 'Hi');
+  });
+
+  test('saveDraft passes draftId through', () async {
+    await const FfiClient().saveDraft(
+      accountId: 1,
+      subject: 'Hi',
+      body: 'body',
+      to: const [],
+      cc: const [],
+      bcc: const [],
+      draftId: 7,
+    );
+    expect(api.lastSaveDraft?.id, 7);
+  });
+
+  test('listDrafts passes accountId through', () async {
+    api.draftsList = const [
+      DraftSummary(
+        id: 1,
+        accountId: 1,
+        subject: 'First',
+        updatedAt: 1,
+      ),
+    ];
+
+    final drafts = await const FfiClient().listDrafts(accountId: 1);
+
+    expect(drafts, api.draftsList);
+    expect(api.lastListDraftsAccountId, 1);
+  });
+
+  test('loadDraft passes accountId and id, null when absent', () async {
+    api.loadDraftResult = null;
+
+    final draft = await const FfiClient().loadDraft(accountId: 1, id: 5);
+    expect(draft, isNull);
+    expect(api.lastLoadDraftAccountId, 1);
+    expect(api.lastLoadDraftId, 5);
+
+    api.loadDraftResult = const DraftPayload(
+      id: 5,
+      accountId: 1,
+      subject: 'Hello',
+      body: 'Body text',
+      to: [],
+      cc: [],
+      bcc: [],
+    );
+
+    final loaded = await const FfiClient().loadDraft(accountId: 1, id: 5);
+    expect(loaded?.subject, 'Hello');
+  });
+
+  test('deleteDraft forwards accountId and id', () async {
+    await const FfiClient().deleteDraft(accountId: 1, id: 3);
+    expect(api.lastDeleteDraftAccountId, 1);
+    expect(api.lastDeleteDraftId, 3);
   });
 }

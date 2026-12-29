@@ -44,6 +44,11 @@ class ComposeBloc extends Bloc<ComposeEvent, ComposeState> {
     return super.close();
   }
 
+  /// Account that owns the current draft (set when a draft is loaded).
+  /// Writes (autosave/send/discard) always use this account — never the
+  /// retargetable `selectedAccountId` — preventing cross-account IDOR.
+  int? get _writeAccountId => state.owningAccountId ?? state.selectedAccountId;
+
   Future<void> _onLoadRequested(
     ComposeLoadRequested event,
     Emitter<ComposeState> emit,
@@ -97,6 +102,7 @@ class ComposeBloc extends Bloc<ComposeEvent, ComposeState> {
           cc: List.from(draft.cc),
           bcc: List.from(draft.bcc),
           selectedAccountId: draft.accountId,
+          owningAccountId: draft.accountId,
           pendingDraftId: draft.id,
         ),
       );
@@ -123,7 +129,6 @@ class ComposeBloc extends Bloc<ComposeEvent, ComposeState> {
         to: event.to ?? state.to,
         cc: event.cc ?? state.cc,
         bcc: event.bcc ?? state.bcc,
-        selectedAccountId: event.accountId ?? state.selectedAccountId,
         sendFailure: event.clearSendFailure ? null : state.sendFailure,
         sendQueued: event.clearSendQueued ? false : state.sendQueued,
         discardFailure: event.clearDiscardFailure ? null : state.discardFailure,
@@ -137,7 +142,7 @@ class ComposeBloc extends Bloc<ComposeEvent, ComposeState> {
     Emitter<ComposeState> emit,
   ) async {
     if (state.saving) return;
-    final accountId = state.selectedAccountId;
+    final accountId = _writeAccountId;
     if (accountId == null) {
       emit(
         state.copyWith(
@@ -156,6 +161,7 @@ class ComposeBloc extends Bloc<ComposeEvent, ComposeState> {
         to: state.to,
         cc: state.cc,
         bcc: state.bcc,
+        draftId: state.pendingDraftId,
       );
       if (emit.isDone) return;
       emit(
@@ -176,8 +182,8 @@ class ComposeBloc extends Bloc<ComposeEvent, ComposeState> {
     } on AppFailure catch (failure) {
       if (emit.isDone) return;
       emit(state.copyWith(saving: false, autosaveFailure: failure.message));
-    } catch (error, stackTrace) {
-      logError('compose_autosave_failed', error: error, stackTrace: stackTrace);
+    } catch (error) {
+      logError('compose_autosave_failed', error: error);
       if (emit.isDone) return;
       emit(state.copyWith(saving: false, autosaveFailure: 'Autosave failed'));
     }
@@ -188,7 +194,7 @@ class ComposeBloc extends Bloc<ComposeEvent, ComposeState> {
     Emitter<ComposeState> emit,
   ) async {
     if (state.sending) return;
-    final accountId = state.selectedAccountId;
+    final accountId = _writeAccountId;
     if (accountId == null) {
       emit(state.copyWith(sendFailure: 'Choose a sending account'));
       return;
@@ -209,14 +215,15 @@ class ComposeBloc extends Bloc<ComposeEvent, ComposeState> {
         to: state.to,
         cc: state.cc,
         bcc: state.bcc,
+        draftId: state.pendingDraftId,
       );
       if (emit.isDone) return;
       emit(state.copyWith(sending: false, sendQueued: true));
     } on AppFailure catch (failure) {
       if (emit.isDone) return;
       emit(state.copyWith(sending: false, sendFailure: failure.message));
-    } catch (error, stackTrace) {
-      logError('compose_send_failed', error: error, stackTrace: stackTrace);
+    } catch (error) {
+      logError('compose_send_failed', error: error);
       if (emit.isDone) return;
       emit(state.copyWith(sending: false, sendFailure: 'Send failed'));
     }
@@ -227,7 +234,7 @@ class ComposeBloc extends Bloc<ComposeEvent, ComposeState> {
     Emitter<ComposeState> emit,
   ) async {
     if (state.pendingDraftId != null) {
-      final accountId = state.selectedAccountId;
+      final accountId = _writeAccountId;
       final draftId = state.pendingDraftId!;
       try {
         if (accountId != null) {
@@ -239,12 +246,8 @@ class ComposeBloc extends Bloc<ComposeEvent, ComposeState> {
         // discarded; keep the composer open (USER_FLOW §6).
         emit(state.copyWith(discardFailure: failure.message));
         return;
-      } catch (error, stackTrace) {
-        logError(
-          'compose_discard_failed',
-          error: error,
-          stackTrace: stackTrace,
-        );
+      } catch (error) {
+        logError('compose_discard_failed', error: error);
         if (emit.isDone) return;
         emit(state.copyWith(discardFailure: 'Discard failed'));
         return;
@@ -269,10 +272,30 @@ class ComposeBloc extends Bloc<ComposeEvent, ComposeState> {
 
   /// Returns a validation message when the message cannot be sent, else
   /// null. Recipient validation is delegated to the daemon's SMTP adapter
-  /// (ST2) at send time; here we only check for an empty To field.
+  /// (ST2) at send time; here we only check for an empty To field plus
+  /// client-side size/count caps matching the daemon (Fix #8).
   String? _validate() {
     if (state.to.isEmpty) {
       return 'Add at least one recipient';
+    }
+    const subjectMax = 1024;
+    const bodyMax = 1_048_576;
+    const recipientsMax = 100;
+    if (state.subject.length > subjectMax) {
+      return 'Subject exceeds $subjectMax bytes';
+    }
+    if (state.body.length > bodyMax) {
+      return 'Message body exceeds ${bodyMax ~/ 1024} KiB';
+    }
+    for (final name in const ['to', 'cc', 'bcc']) {
+      final list = switch (name) {
+        'to' => state.to,
+        'cc' => state.cc,
+        _ => state.bcc,
+      };
+      if (list.length > recipientsMax) {
+        return '$name exceeds $recipientsMax recipients';
+      }
     }
     return null;
   }
@@ -350,6 +373,7 @@ final class ComposeState {
   const ComposeState({
     this.accounts = const [],
     this.selectedAccountId,
+    this.owningAccountId,
     this.draft,
     this.subject = '',
     this.body = '',
@@ -372,6 +396,11 @@ final class ComposeState {
 
   /// Account the message will be sent from.
   final int? selectedAccountId;
+
+  /// Account that owns the current draft (set when a draft is loaded).
+  /// Writes always use this account, never the retargetable
+  /// `selectedAccountId` — prevents cross-account IDOR (Fix #2).
+  final int? owningAccountId;
 
   /// The draft being resumed, if any.
   final DraftPayload? draft;
@@ -409,6 +438,8 @@ final class ComposeState {
     List<AccountSummary>? accounts,
     int? selectedAccountId,
     bool clearSelectedAccountId = false,
+    int? owningAccountId,
+    bool clearOwningAccountId = false,
     DraftPayload? draft,
     bool clearDraft = false,
     String? subject,
@@ -438,6 +469,9 @@ final class ComposeState {
       selectedAccountId: clearSelectedAccountId
           ? null
           : selectedAccountId ?? this.selectedAccountId,
+      owningAccountId: clearOwningAccountId
+          ? null
+          : owningAccountId ?? this.owningAccountId,
       draft: clearDraft ? null : draft ?? this.draft,
       subject: subject ?? this.subject,
       body: body ?? this.body,
@@ -471,6 +505,7 @@ final class ComposeState {
           runtimeType == other.runtimeType &&
           _sameAccountList(accounts, other.accounts) &&
           selectedAccountId == other.selectedAccountId &&
+          owningAccountId == other.owningAccountId &&
           draft == other.draft &&
           subject == other.subject &&
           body == other.body &&
@@ -507,6 +542,7 @@ final class ComposeState {
   int get hashCode =>
       Object.hashAll(accounts) ^
       selectedAccountId.hashCode ^
+      owningAccountId.hashCode ^
       draft.hashCode ^
       subject.hashCode ^
       body.hashCode ^

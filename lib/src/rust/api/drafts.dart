@@ -14,6 +14,8 @@ import 'system.dart';
 
 /// Saves a composer draft as an outbox `save_draft` op; replies with the
 /// outbox row id so the composer can resume it later (PRD F5.4).
+/// When `draft_id` is `Some`, the update is scoped to that existing row
+/// and the writer verifies ownership (IDOR guard).
 Future<PlatformInt64> saveDraft({
   required PlatformInt64 accountId,
   required String subject,
@@ -21,6 +23,7 @@ Future<PlatformInt64> saveDraft({
   required List<String> to,
   required List<String> cc,
   required List<String> bcc,
+  PlatformInt64? draftId,
 }) => RustLib.instance.api.crateApiDraftsSaveDraft(
   accountId: accountId,
   subject: subject,
@@ -28,6 +31,7 @@ Future<PlatformInt64> saveDraft({
   to: to,
   cc: cc,
   bcc: bcc,
+  draftId: draftId,
 );
 
 /// Lists one account's drafts newest-first (PRD F5.4).

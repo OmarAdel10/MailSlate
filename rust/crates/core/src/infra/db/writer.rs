@@ -191,8 +191,12 @@ pub enum WriteOp {
         id_tx: Option<mpsc::Sender<i64>>,
     },
 
-    /// Deletes one outbox row by id (draft discard).
-    OutboxDelete { id: i64 },
+    /// Deletes one outbox row by id and account_id (draft discard).
+    OutboxDelete {
+        id: i64,
+        account_id: i64,
+        id_tx: Option<mpsc::Sender<i64>>,
+    },
 }
 
 /// Handle for enqueueing writes; `Drop` closes the channel first
@@ -733,15 +737,50 @@ fn flush_batch(conn: &mut Connection, batch: &[WriteOp], on_error: &dyn Fn(Strin
                 id,
                 id_tx,
             } => {
+                // Ownership check: when updating an existing draft
+                // (id: Some), verify the existing draft's account_id
+                // matches the payload's account_id — prevents IDOR
+                // where a draft loaded from account A is overwritten
+                // under account B.
+                if let Some(draft_id) = id.as_ref() {
+                    let existing: Option<i64> = tx
+                        .query_row(
+                            "SELECT account_id FROM outbox WHERE id = ?1 AND kind = 'save_draft'",
+                            [*draft_id],
+                            |row| row.get(0),
+                        )
+                        .ok()
+                        .flatten();
+                    match existing {
+                        Some(existing_account_id) if existing_account_id != *account_id => {
+                            on_error(format!(
+                                "draft {draft_id} owned by account {existing_account_id}, not {account_id}"
+                            ));
+                            if let Some(tx_chan) = id_tx.as_ref() {
+                                let _ = tx_chan.send(-1);
+                            }
+                            continue;
+                        }
+                        None => {
+                            // Draft doesn't exist — nothing to update.
+                            if let Some(tx_chan) = id_tx.as_ref() {
+                                let _ = tx_chan.send(-1);
+                            }
+                            continue;
+                        }
+                        _ => {} // ownership matches, proceed
+                    }
+                }
+
                 // Claim the id inside the writer transaction so the
                 // claim and the insert are atomic (no cross-connection
-                // race, no mismatched id → row mapping).
+                // race, no mismatched id → row mapping). id is a global
+                // PK, so the claim is unscoped (no account/kind WHERE).
                 let assigned_id: i64 = match id.as_ref() {
                     Some(id) => *id,
                     None => match tx.query_row(
-                        "SELECT COALESCE(MAX(id), 0) + 1 FROM outbox
-                         WHERE account_id = ?1 AND kind = ?2",
-                        rusqlite::params![account_id, kind],
+                        "SELECT COALESCE(MAX(id), 0) + 1 FROM outbox",
+                        [],
                         |row| row.get(0),
                     ) {
                         Ok(id) => id,
@@ -754,30 +793,70 @@ fn flush_batch(conn: &mut Connection, batch: &[WriteOp], on_error: &dyn Fn(Strin
                         }
                     },
                 };
-                if let Err(err) = tx.execute(
-                    "INSERT INTO outbox(
+
+                // Only report success after the insert commits. A PK
+                // conflict (e.g. id already taken) must surface as
+                // failure, not a silent id report with a lost body.
+                let insert_ok = tx
+                    .execute(
+                        "INSERT INTO outbox(
                         id, account_id, kind, payload_json,
                         target_message_id, target_thread_id,
                         created_at
                      ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, unixepoch())",
-                    rusqlite::params![
-                        assigned_id,
-                        account_id,
-                        kind,
-                        payload_json,
-                        target_message_id,
-                        target_thread_id,
-                    ],
-                ) {
-                    on_error(format!("outbox push failed: {err}"));
+                        rusqlite::params![
+                            assigned_id,
+                            account_id,
+                            kind,
+                            payload_json,
+                            target_message_id,
+                            target_thread_id,
+                        ],
+                    )
+                    .is_ok();
+
+                if !insert_ok {
+                    on_error(format!("outbox insert failed for id {assigned_id}"));
+                    if let Some(tx_chan) = id_tx.as_ref() {
+                        let _ = tx_chan.send(-1);
+                    }
+                    continue;
                 }
-                if let Some(tx) = id_tx.as_ref() {
-                    let _ = tx.send(assigned_id);
+
+                if let Some(tx_chan) = id_tx.as_ref() {
+                    let _ = tx_chan.send(assigned_id);
                 }
             }
-            WriteOp::OutboxDelete { id } => {
-                if let Err(err) = tx.execute("DELETE FROM outbox WHERE id = ?1", [id]) {
-                    on_error(format!("outbox delete failed: {err}"));
+            WriteOp::OutboxDelete {
+                id,
+                account_id,
+                id_tx,
+            } => {
+                // Atomic check+delete: only remove rows owned by the
+                // given account and of kind save_draft. Reports the
+                // rows-matched count via id_tx so callers can detect
+                // NotFound (wrong account or missing draft).
+                let deleted = tx.execute(
+                    "DELETE FROM outbox WHERE id = ?1 AND account_id = ?2 AND kind = 'save_draft'",
+                    [id, account_id],
+                );
+                match deleted {
+                    Ok(0) => {
+                        if let Some(tx_chan) = id_tx.as_ref() {
+                            let _ = tx_chan.send(-1);
+                        }
+                    }
+                    Ok(n) => {
+                        if let Some(tx_chan) = id_tx.as_ref() {
+                            let _ = tx_chan.send(n as i64);
+                        }
+                    }
+                    Err(err) => {
+                        on_error(format!("outbox delete failed: {err}"));
+                        if let Some(tx_chan) = id_tx.as_ref() {
+                            let _ = tx_chan.send(-1);
+                        }
+                    }
                 }
             }
             WriteOp::Flush(ack) => {

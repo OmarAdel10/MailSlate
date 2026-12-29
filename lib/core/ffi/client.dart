@@ -165,6 +165,8 @@ class FfiClient {
 
   /// Saves a composer draft as an outbox `save_draft` op (PRD F5.4).
   /// Returns the outbox row id so the composer can resume it later.
+  /// When [draftId] is provided, the update is scoped to that existing
+  /// row with an ownership check on the daemon.
   Future<int> saveDraft({
     required int accountId,
     required String subject,
@@ -172,6 +174,7 @@ class FfiClient {
     required List<String> to,
     required List<String> cc,
     required List<String> bcc,
+    int? draftId,
   }) => _guard(
     () => rust_drafts.saveDraft(
       accountId: accountId,
@@ -180,6 +183,7 @@ class FfiClient {
       to: to,
       cc: cc,
       bcc: bcc,
+      draftId: draftId,
     ),
   );
 

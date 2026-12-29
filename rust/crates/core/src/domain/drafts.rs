@@ -57,11 +57,18 @@ pub enum DraftError {
 }
 
 /// Pushes a draft as an outbox `save_draft` op and returns the
-/// outbox row id. The id is claimed inside the WriterActor's
-/// transaction (atomic with the insert), so no read-after-write
-/// across connections is needed and the returned id always matches
-/// the stored row. Durable on return.
-pub fn save_draft(writer: &WriterActor, payload: &DraftPayload) -> Result<i64, DraftError> {
+/// outbox row id. When `draft_id` is `Some`, the update is scoped to
+/// that existing row: the writer transaction verifies the row's
+/// `account_id` matches `payload.account_id` (IDOR guard) and rejects
+/// mismatches with a negative id. The id is claimed inside the
+/// WriterActor's transaction (atomic with the insert), so no
+/// read-after-write across connections is needed and the returned id
+/// always matches the stored row. Durable on return.
+pub fn save_draft(
+    writer: &WriterActor,
+    payload: &DraftPayload,
+    draft_id: Option<i64>,
+) -> Result<i64, DraftError> {
     let (id_tx, id_rx) = mpsc::channel();
     writer.enqueue(WriteOp::OutboxPush {
         account_id: payload.account_id,
@@ -77,13 +84,19 @@ pub fn save_draft(writer: &WriterActor, payload: &DraftPayload) -> Result<i64, D
         .map_err(|err| DraftError::Malformed(err.to_string()))?,
         target_message_id: None,
         target_thread_id: None,
-        id: None,
+        id: draft_id,
         id_tx: Some(id_tx),
     })?;
     writer.flush()?;
     let id = id_rx
         .recv()
         .map_err(|_| DraftError::Writer(WriteError::Closed))?;
+    if id < 0 {
+        return Err(DraftError::Writer(WriteError::Failed(format!(
+            "save_draft rejected for draft_id={draft_id:?} account_id={} (ownership mismatch or missing draft)",
+            payload.account_id
+        ))));
+    }
     Ok(id)
 }
 
@@ -93,14 +106,15 @@ pub fn list_drafts(
     account_id: i64,
 ) -> rusqlite::Result<Vec<DraftSummary>> {
     let mut stmt = conn.prepare(
-        "SELECT id, payload_json
+        "SELECT id, created_at, payload_json
          FROM outbox
          WHERE account_id = ?1 AND kind = 'save_draft'
          ORDER BY id DESC",
     )?;
     let rows = stmt.query_map(rusqlite::params![account_id], |row| {
         let id: i64 = row.get(0)?;
-        let payload_str: String = row.get(1)?;
+        let updated_at: i64 = row.get(1)?;
+        let payload_str: String = row.get(2)?;
         let payload: Value = serde_json::from_str(&payload_str).map_err(|e| {
             rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
         })?;
@@ -112,7 +126,7 @@ pub fn list_drafts(
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string(),
-            updated_at: id,
+            updated_at,
         })
     })?;
     rows.collect()
@@ -128,13 +142,14 @@ pub fn load_draft(
 ) -> rusqlite::Result<Option<Draft>> {
     let row = conn
         .prepare(
-            "SELECT account_id, payload_json
+            "SELECT account_id, created_at, payload_json
              FROM outbox
              WHERE id = ?2 AND kind = 'save_draft' AND account_id = ?1",
         )?
         .query_row(rusqlite::params![account_id, id], |row| {
             let account_id: i64 = row.get(0)?;
-            let payload_str: String = row.get(1)?;
+            let created_at: i64 = row.get(1)?;
+            let payload_str: String = row.get(2)?;
             let payload: Value = serde_json::from_str(&payload_str).map_err(|e| {
                 rusqlite::Error::FromSqlConversionFailure(
                     0,
@@ -142,11 +157,11 @@ pub fn load_draft(
                     Box::new(e),
                 )
             })?;
-            Ok((account_id, payload))
+            Ok((account_id, created_at, payload))
         })
         .optional()?;
 
-    let Some((account_id, payload)) = row else {
+    let Some((account_id, created_at, payload)) = row else {
         return Ok(None);
     };
 
@@ -178,29 +193,31 @@ pub fn load_draft(
         to: get_strings("to"),
         cc: get_strings("cc"),
         bcc: get_strings("bcc"),
-        created_at: id,
-        updated_at: id,
+        created_at,
+        updated_at: created_at,
     }))
 }
 
-/// Deletes one draft by id for `account_id`. Returns [`DraftError::NotFound`]
-/// when absent or when the id belongs to a different account.
-pub fn delete_draft(
-    writer: &WriterActor,
-    conn: &rusqlite::Connection,
-    account_id: i64,
-    id: i64,
-) -> Result<(), DraftError> {
-    let exists: bool = conn.query_row(
-        "SELECT COUNT(*) > 0 FROM outbox WHERE id = ?2 AND kind = 'save_draft' AND account_id = ?1",
-        rusqlite::params![account_id, id],
-        |row| row.get(0),
-    )?;
-    if !exists {
+/// Deletes one draft by id for `account_id`. The ownership check and
+/// delete run atomically inside the writer transaction
+/// (`DELETE ... WHERE id = ? AND account_id = ? AND kind = 'save_draft'`),
+/// so there is no TOCTOU gap between the existence check and the delete.
+/// Returns [`DraftError::NotFound`] when absent or when the id belongs
+/// to a different account.
+pub fn delete_draft(writer: &WriterActor, account_id: i64, id: i64) -> Result<(), DraftError> {
+    let (id_tx, id_rx): (mpsc::Sender<i64>, mpsc::Receiver<i64>) = mpsc::channel();
+    writer.enqueue(WriteOp::OutboxDelete {
+        id,
+        account_id,
+        id_tx: Some(id_tx),
+    })?;
+    writer.flush()?;
+    let deleted = id_rx
+        .recv()
+        .map_err(|_| DraftError::Writer(WriteError::Closed))?;
+    if deleted < 1 {
         return Err(DraftError::NotFound(id));
     }
-    writer.enqueue(WriteOp::OutboxDelete { id })?;
-    writer.flush()?;
     Ok(())
 }
 
@@ -248,6 +265,7 @@ mod tests {
                 cc: vec!["bob@example.com".to_string()],
                 bcc: vec![],
             },
+            None,
         )
         .expect("save draft");
 
@@ -278,6 +296,7 @@ mod tests {
                 cc: vec![],
                 bcc: vec![],
             },
+            None,
         )
         .expect("save 1");
         save_draft(
@@ -290,6 +309,7 @@ mod tests {
                 cc: vec![],
                 bcc: vec![],
             },
+            None,
         )
         .expect("save 2");
 
@@ -316,10 +336,11 @@ mod tests {
                 cc: vec![],
                 bcc: vec![],
             },
+            None,
         )
         .expect("save draft");
 
-        delete_draft(&writer, &conn, 1, id).expect("delete draft");
+        delete_draft(&writer, 1, id).expect("delete draft");
         assert!(
             load_draft(&conn, 1, id)
                 .expect("load after delete")
@@ -332,8 +353,8 @@ mod tests {
         let dir = migrated_dir();
         let db_path = dir.path().join(DB_FILE_NAME);
         let writer = WriterActor::spawn(db_path.as_path());
-        let conn = open_readonly(&db_path).expect("open");
-        assert!(delete_draft(&writer, &conn, 1, 999).is_err());
+        let _conn = open_readonly(&db_path).expect("open");
+        assert!(delete_draft(&writer, 1, 999).is_err());
     }
 
     #[test]
@@ -353,15 +374,16 @@ mod tests {
                 cc: vec![],
                 bcc: vec![],
             },
+            None,
         )
         .expect("save draft");
 
         // Account 2 must not see account 1's draft (IDOR guard).
         assert!(load_draft(&conn, 2, id).expect("load draft").is_none());
-        assert!(delete_draft(&writer, &conn, 2, id).is_err());
+        assert!(delete_draft(&writer, 2, id).is_err());
         // Account 1 can still load/delete its own draft.
         assert!(load_draft(&conn, 1, id).expect("load draft").is_some());
-        delete_draft(&writer, &conn, 1, id).expect("delete draft");
+        delete_draft(&writer, 1, id).expect("delete draft");
         assert!(
             load_draft(&conn, 1, id)
                 .expect("load after delete")

@@ -32,10 +32,11 @@ class FakeFfiClient extends FfiClient {
     required List<String> cc,
     required List<String> bcc,
     required String body,
+    int? draftId,
   }) async {
     if (shouldFail) throw UnexpectedFailure(message: 'save failed');
     savedDraft = DraftPayload(
-      id: savedDraft?.id ?? 1,
+      id: draftId ?? savedDraft?.id ?? 1,
       accountId: accountId,
       subject: subject,
       body: body,
@@ -208,6 +209,25 @@ void main() {
       await bloc.stream.firstWhere((s) => s.draft != null);
       bloc.add(const ComposeDiscardRequested());
       expect(client.deleteError, isNull);
+      await bloc.close();
+    });
+
+    test('autosave request triggers saveDraft', () async {
+      client.loadedDraft = null;
+      final bloc = ComposeBloc(client);
+      await bloc.stream.firstWhere((s) => s.selectedAccountId != null);
+      bloc.add(
+        const ComposeFieldChanged(
+          subject: 'Timer',
+          body: 'Body',
+          to: ['alice@example.com'],
+        ),
+      );
+      await bloc.stream.firstWhere((s) => !s.saving);
+      bloc.add(const ComposeAutosaveRequested());
+      await bloc.stream.firstWhere((s) => !s.saving);
+      expect(client.savedDraft?.subject, 'Timer');
+      expect(bloc.state.pendingDraftId, 1);
       await bloc.close();
     });
   });
