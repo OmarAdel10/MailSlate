@@ -175,12 +175,20 @@ pub enum WriteOp {
     /// Pushes one outbox op (send / save_draft / ...). The outbox
     /// drain (ST4) replays pending ops; the composer pushes save_draft
     /// on every autosave and send on submit (PRD F5.4/F5.6).
+    ///
+    /// When `id` is `None` the writer claims `COALESCE(MAX(id), 0) + 1`
+    /// for `(account_id, kind)` inside its own transaction and inserts
+    /// with that explicit id — the caller never pre-claims on a separate
+    /// connection (that broke the id→row-id contract, ST3 C1/F1).
+    /// `id_tx`, when `Some`, receives the assigned id after the insert.
     OutboxPush {
         account_id: i64,
         kind: String,
         payload_json: String,
         target_message_id: Option<i64>,
         target_thread_id: Option<i64>,
+        id: Option<i64>,
+        id_tx: Option<mpsc::Sender<i64>>,
     },
 
     /// Deletes one outbox row by id (draft discard).
@@ -722,14 +730,38 @@ fn flush_batch(conn: &mut Connection, batch: &[WriteOp], on_error: &dyn Fn(Strin
                 payload_json,
                 target_message_id,
                 target_thread_id,
+                id,
+                id_tx,
             } => {
+                // Claim the id inside the writer transaction so the
+                // claim and the insert are atomic (no cross-connection
+                // race, no mismatched id → row mapping).
+                let assigned_id: i64 = match id.as_ref() {
+                    Some(id) => *id,
+                    None => match tx.query_row(
+                        "SELECT COALESCE(MAX(id), 0) + 1 FROM outbox
+                         WHERE account_id = ?1 AND kind = ?2",
+                        rusqlite::params![account_id, kind],
+                        |row| row.get(0),
+                    ) {
+                        Ok(id) => id,
+                        Err(err) => {
+                            on_error(format!("outbox id claim failed: {err}"));
+                            if let Some(tx) = id_tx.as_ref() {
+                                let _ = tx.send(-1);
+                            }
+                            continue;
+                        }
+                    },
+                };
                 if let Err(err) = tx.execute(
                     "INSERT INTO outbox(
-                        account_id, kind, payload_json,
+                        id, account_id, kind, payload_json,
                         target_message_id, target_thread_id,
                         created_at
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, unixepoch())",
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, unixepoch())",
                     rusqlite::params![
+                        assigned_id,
                         account_id,
                         kind,
                         payload_json,
@@ -738,6 +770,9 @@ fn flush_batch(conn: &mut Connection, batch: &[WriteOp], on_error: &dyn Fn(Strin
                     ],
                 ) {
                     on_error(format!("outbox push failed: {err}"));
+                }
+                if let Some(tx) = id_tx.as_ref() {
+                    let _ = tx.send(assigned_id);
                 }
             }
             WriteOp::OutboxDelete { id } => {

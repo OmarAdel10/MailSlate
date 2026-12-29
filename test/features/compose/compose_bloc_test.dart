@@ -21,7 +21,6 @@ class FakeFfiClient extends FfiClient {
 
   @override
   Future<List<AccountSummary>> listAccounts() async {
-    if (shouldFail) throw UnexpectedFailure(message: 'boom');
     return Future.value(accounts);
   }
 
@@ -48,13 +47,16 @@ class FakeFfiClient extends FfiClient {
   }
 
   @override
-  Future<DraftPayload?> loadDraft({required int id}) async {
+  Future<DraftPayload?> loadDraft({
+    required int accountId,
+    required int id,
+  }) async {
     if (shouldFail) throw UnexpectedFailure(message: 'load failed');
     return loadedDraft;
   }
 
   @override
-  Future<void> deleteDraft({required int id}) async {
+  Future<void> deleteDraft({required int accountId, required int id}) async {
     if (deleteError != null) throw deleteError!;
   }
 }
@@ -121,8 +123,21 @@ void main() {
     });
 
     test('autosave failure sets state', () async {
-      client = FakeFfiClient(shouldFail: true);
+      client = FakeFfiClient(
+        shouldFail: true,
+        accounts: const [
+          AccountSummary(
+            id: 1,
+            displayName: 'Work',
+            email: 'work@example.com',
+            provider: 'imap',
+            authType: 'password',
+            syncWindowDays: 30,
+          ),
+        ],
+      );
       final bloc = ComposeBloc(client);
+      await bloc.stream.firstWhere((s) => s.selectedAccountId != null);
       bloc.add(const ComposeFieldChanged(subject: 'x', body: 'y', to: []));
       await bloc.stream.firstWhere((s) => s.subject == 'x');
       bloc.add(const ComposeAutosaveRequested());
@@ -141,6 +156,7 @@ void main() {
 
     test('send queues and clears on next field change', () async {
       final bloc = ComposeBloc(client);
+      await bloc.stream.firstWhere((s) => s.selectedAccountId != null);
       bloc.add(
         const ComposeFieldChanged(
           subject: 'Hi',
@@ -153,7 +169,7 @@ void main() {
       await bloc.stream.firstWhere((s) => s.sendQueued);
       expect(bloc.state.sendQueued, true);
       expect(client.savedDraft?.to, ['alice@example.com']);
-      bloc.add(const ComposeFieldChanged(clearSendFailure: true));
+      bloc.add(const ComposeFieldChanged(clearSendQueued: true));
       await bloc.stream.firstWhere((s) => s.sendQueued == false);
       expect(bloc.state.sendQueued, false);
       await bloc.close();

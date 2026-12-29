@@ -4,6 +4,7 @@
 //! whose `payload_json` carries the composed message (PRD F5.4).
 
 use serde_json::{Value, json};
+use std::sync::mpsc;
 
 use crate::infra::db::writer::{WriteError, WriteOp, WriterActor};
 use rusqlite::OptionalExtension;
@@ -56,25 +57,16 @@ pub enum DraftError {
 }
 
 /// Pushes a draft as an outbox `save_draft` op and returns the
-/// outbox row id. The id is claimed before insert (MAX(id)+1 among this
-/// account's save_draft rows) so no read-after-write across connections
-/// is needed. Durable on return.
-pub fn save_draft(
-    writer: &WriterActor,
-    conn: &rusqlite::Connection,
-    payload: &DraftPayload,
-) -> Result<i64, DraftError> {
-    let next_id: i64 = conn.query_row(
-        "SELECT COALESCE(MAX(id), 0) + 1 FROM outbox
-         WHERE account_id = ?1 AND kind = 'save_draft'",
-        rusqlite::params![payload.account_id],
-        |row| row.get(0),
-    )?;
+/// outbox row id. The id is claimed inside the WriterActor's
+/// transaction (atomic with the insert), so no read-after-write
+/// across connections is needed and the returned id always matches
+/// the stored row. Durable on return.
+pub fn save_draft(writer: &WriterActor, payload: &DraftPayload) -> Result<i64, DraftError> {
+    let (id_tx, id_rx) = mpsc::channel();
     writer.enqueue(WriteOp::OutboxPush {
         account_id: payload.account_id,
         kind: "save_draft".to_string(),
         payload_json: serde_json::to_string(&json!({
-            "id": next_id,
             "account_id": payload.account_id,
             "subject": payload.subject,
             "body": payload.body,
@@ -85,9 +77,14 @@ pub fn save_draft(
         .map_err(|err| DraftError::Malformed(err.to_string()))?,
         target_message_id: None,
         target_thread_id: None,
+        id: None,
+        id_tx: Some(id_tx),
     })?;
     writer.flush()?;
-    Ok(next_id)
+    let id = id_rx
+        .recv()
+        .map_err(|_| DraftError::Writer(WriteError::Closed))?;
+    Ok(id)
 }
 
 /// Lists drafts for `account_id`, newest first (by outbox id).
@@ -121,15 +118,21 @@ pub fn list_drafts(
     rows.collect()
 }
 
-/// Loads one draft by id, or None when it does not exist.
-pub fn load_draft(conn: &rusqlite::Connection, id: i64) -> rusqlite::Result<Option<Draft>> {
+/// Loads one draft by id for `account_id`, or None when it does not
+/// exist. Ownership is enforced by `account_id` so callers cannot
+/// read another account's draft (IDOR guard).
+pub fn load_draft(
+    conn: &rusqlite::Connection,
+    account_id: i64,
+    id: i64,
+) -> rusqlite::Result<Option<Draft>> {
     let row = conn
         .prepare(
             "SELECT account_id, payload_json
              FROM outbox
-             WHERE id = ?1 AND kind = 'save_draft'",
+             WHERE id = ?2 AND kind = 'save_draft' AND account_id = ?1",
         )?
-        .query_row(rusqlite::params![id], |row| {
+        .query_row(rusqlite::params![account_id, id], |row| {
             let account_id: i64 = row.get(0)?;
             let payload_str: String = row.get(1)?;
             let payload: Value = serde_json::from_str(&payload_str).map_err(|e| {
@@ -180,15 +183,17 @@ pub fn load_draft(conn: &rusqlite::Connection, id: i64) -> rusqlite::Result<Opti
     }))
 }
 
-/// Deletes a draft by id. Returns [`DraftError::NotFound`] when absent.
+/// Deletes one draft by id for `account_id`. Returns [`DraftError::NotFound`]
+/// when absent or when the id belongs to a different account.
 pub fn delete_draft(
     writer: &WriterActor,
     conn: &rusqlite::Connection,
+    account_id: i64,
     id: i64,
 ) -> Result<(), DraftError> {
     let exists: bool = conn.query_row(
-        "SELECT COUNT(*) > 0 FROM outbox WHERE id = ?1 AND kind = 'save_draft'",
-        rusqlite::params![id],
+        "SELECT COUNT(*) > 0 FROM outbox WHERE id = ?2 AND kind = 'save_draft' AND account_id = ?1",
+        rusqlite::params![account_id, id],
         |row| row.get(0),
     )?;
     if !exists {
@@ -235,7 +240,6 @@ mod tests {
 
         let id = save_draft(
             &writer,
-            &conn,
             &DraftPayload {
                 account_id: 1,
                 subject: "Hello".to_string(),
@@ -247,7 +251,7 @@ mod tests {
         )
         .expect("save draft");
 
-        let loaded = load_draft(&conn, id)
+        let loaded = load_draft(&conn, 1, id)
             .expect("load draft")
             .expect("draft exists");
         assert_eq!(loaded.subject, "Hello");
@@ -266,7 +270,6 @@ mod tests {
 
         save_draft(
             &writer,
-            &conn,
             &DraftPayload {
                 account_id: 1,
                 subject: "First".to_string(),
@@ -279,7 +282,6 @@ mod tests {
         .expect("save 1");
         save_draft(
             &writer,
-            &conn,
             &DraftPayload {
                 account_id: 1,
                 subject: "Second".to_string(),
@@ -306,7 +308,6 @@ mod tests {
 
         let id = save_draft(
             &writer,
-            &conn,
             &DraftPayload {
                 account_id: 1,
                 subject: "To delete".to_string(),
@@ -318,8 +319,12 @@ mod tests {
         )
         .expect("save draft");
 
-        delete_draft(&writer, &conn, id).expect("delete draft");
-        assert!(load_draft(&conn, id).expect("load after delete").is_none());
+        delete_draft(&writer, &conn, 1, id).expect("delete draft");
+        assert!(
+            load_draft(&conn, 1, id)
+                .expect("load after delete")
+                .is_none()
+        );
     }
 
     #[test]
@@ -328,6 +333,39 @@ mod tests {
         let db_path = dir.path().join(DB_FILE_NAME);
         let writer = WriterActor::spawn(db_path.as_path());
         let conn = open_readonly(&db_path).expect("open");
-        assert!(delete_draft(&writer, &conn, 999).is_err());
+        assert!(delete_draft(&writer, &conn, 1, 999).is_err());
+    }
+
+    #[test]
+    fn load_draft_rejects_wrong_account() {
+        let dir = migrated_dir();
+        let db_path = dir.path().join(DB_FILE_NAME);
+        let writer = WriterActor::spawn(db_path.as_path());
+        let conn = open_readonly(&db_path).expect("open");
+
+        let id = save_draft(
+            &writer,
+            &DraftPayload {
+                account_id: 1,
+                subject: "Private".to_string(),
+                body: "x".to_string(),
+                to: vec![],
+                cc: vec![],
+                bcc: vec![],
+            },
+        )
+        .expect("save draft");
+
+        // Account 2 must not see account 1's draft (IDOR guard).
+        assert!(load_draft(&conn, 2, id).expect("load draft").is_none());
+        assert!(delete_draft(&writer, &conn, 2, id).is_err());
+        // Account 1 can still load/delete its own draft.
+        assert!(load_draft(&conn, 1, id).expect("load draft").is_some());
+        delete_draft(&writer, &conn, 1, id).expect("delete draft");
+        assert!(
+            load_draft(&conn, 1, id)
+                .expect("load after delete")
+                .is_none()
+        );
     }
 }

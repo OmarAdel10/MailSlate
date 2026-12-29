@@ -36,9 +36,8 @@ class _ComposeScreenState extends State<ComposeScreen> {
   void initState() {
     super.initState();
     _bloc = ComposeBloc(getIt<FfiClient>(), draftId: widget.draftId);
-    if (widget.draftId != null && widget.draftId! > 0) {
-      _bloc.add(ComposeLoadDraftRequested(draftId: widget.draftId!));
-    }
+    // The bloc constructor already adds ComposeLoadDraftRequested when
+    // draftId != null; do not double-emit here (ST3 L15).
   }
 
   @override
@@ -60,9 +59,13 @@ class _ComposeScreenState extends State<ComposeScreen> {
       child: BlocListener<ComposeBloc, ComposeState>(
         bloc: _bloc,
         listener: (context, state) {
-          if (state.sendQueued) {
-            widget.onClose?.call();
-          }
+          // Sync text controllers from bloc state after the frame, never
+          // during build (setting controller.text inside build throws
+          // "setState() called during build" — ST3 H1).
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (!mounted) return;
+            _syncControllers(state);
+          });
           if (state.sendFailure != null) {
             ScaffoldMessenger.of(context).showSnackBar(
               SnackBar(
@@ -73,6 +76,19 @@ class _ComposeScreenState extends State<ComposeScreen> {
             );
             _bloc.add(const ComposeFieldChanged(clearSendFailure: true));
           }
+          if (state.discardFailure != null) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(
+                content: Text(state.discardFailure!),
+                backgroundColor: tokens.error,
+                behavior: SnackBarBehavior.floating,
+              ),
+            );
+            _bloc.add(const ComposeFieldChanged(clearDiscardFailure: true));
+          }
+          // NOTE: do NOT auto-close on sendQueued in ST3 — the actual SMTP
+          // send (and close) lands in ST4. sendQueued just marks the draft
+          // as queued for the outbox drainer (ST3 M1).
         },
         child: CallbackShortcuts(
           bindings: <ShortcutActivator, VoidCallback>{
@@ -124,7 +140,6 @@ class _ComposeScreenState extends State<ComposeScreen> {
                     BlocBuilder<ComposeBloc, ComposeState>(
                       bloc: _bloc,
                       builder: (context, state) {
-                        _syncControllers(state);
                         return _AccountSelector(
                           accountId: state.selectedAccountId,
                           accounts: state.accounts,

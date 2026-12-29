@@ -375,13 +375,17 @@ class FakeRustLibApi extends RustLibApi {
 
   @override
   Future<DraftPayload?> crateApiDraftsLoadDraft({
+    required PlatformInt64 accountId,
     required PlatformInt64 id,
   }) async {
     return loadDraftResult;
   }
 
   @override
-  Future<void> crateApiDraftsDeleteDraft({required PlatformInt64 id}) async {}
+  Future<void> crateApiDraftsDeleteDraft({
+    required PlatformInt64 accountId,
+    required PlatformInt64 id,
+  }) async {}
 }
 
 void main() {

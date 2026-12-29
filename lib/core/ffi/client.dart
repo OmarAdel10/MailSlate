@@ -187,13 +187,16 @@ class FfiClient {
   Future<List<rust_drafts.DraftSummary>> listDrafts({required int accountId}) =>
       _guard(() => rust_drafts.listDrafts(accountId: accountId));
 
-  /// Loads one draft by id, or null when it does not exist (PRD F5.4).
-  Future<rust_drafts.DraftPayload?> loadDraft({required int id}) =>
-      _guard(() => rust_drafts.loadDraft(id: id));
+  /// Loads one draft by id for `accountId`, or null when it does not
+  /// exist or is not owned by the account (PRD F5.4).
+  Future<rust_drafts.DraftPayload?> loadDraft({
+    required int accountId,
+    required int id,
+  }) => _guard(() => rust_drafts.loadDraft(accountId: accountId, id: id));
 
-  /// Deletes one draft by id (PRD F5.4).
-  Future<void> deleteDraft({required int id}) =>
-      _guard(() => rust_drafts.deleteDraft(id: id));
+  /// Deletes one draft by id for `accountId` (PRD F5.4).
+  Future<void> deleteDraft({required int accountId, required int id}) =>
+      _guard(() => rust_drafts.deleteDraft(accountId: accountId, id: id));
 
   Future<T> _guard<T>(Future<T> Function() call) async {
     try {

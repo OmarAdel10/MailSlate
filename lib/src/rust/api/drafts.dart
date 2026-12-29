@@ -9,7 +9,7 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
 import 'system.dart';
 
-// These functions are ignored because they are not marked as `pub`: `connect`, `field_i64`, `field_str`, `internal`, `string_array`
+// These functions are ignored because they are not marked as `pub`: `connect`, `field_i64`, `field_str`, `internal`, `string_array`, `validation`
 // These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `fmt`, `fmt`
 
 /// Saves a composer draft as an outbox `save_draft` op; replies with the
@@ -34,13 +34,22 @@ Future<PlatformInt64> saveDraft({
 Future<List<DraftSummary>> listDrafts({required PlatformInt64 accountId}) =>
     RustLib.instance.api.crateApiDraftsListDrafts(accountId: accountId);
 
-/// Loads one draft by id, or None when it does not exist (PRD F5.4).
-Future<DraftPayload?> loadDraft({required PlatformInt64 id}) =>
-    RustLib.instance.api.crateApiDraftsLoadDraft(id: id);
+/// Loads one draft by id for `account_id`, or None when it does not
+/// exist or is not owned by the account (PRD F5.4).
+Future<DraftPayload?> loadDraft({
+  required PlatformInt64 accountId,
+  required PlatformInt64 id,
+}) =>
+    RustLib.instance.api.crateApiDraftsLoadDraft(accountId: accountId, id: id);
 
-/// Deletes one draft by id (PRD F5.4).
-Future<void> deleteDraft({required PlatformInt64 id}) =>
-    RustLib.instance.api.crateApiDraftsDeleteDraft(id: id);
+/// Deletes one draft by id for `account_id` (PRD F5.4).
+Future<void> deleteDraft({
+  required PlatformInt64 accountId,
+  required PlatformInt64 id,
+}) => RustLib.instance.api.crateApiDraftsDeleteDraft(
+  accountId: accountId,
+  id: id,
+);
 
 /// One draft payload, as the composer sends and receives it.
 class DraftPayload {

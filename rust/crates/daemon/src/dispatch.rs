@@ -1006,23 +1006,37 @@ fn save_draft_dispatch(ctx: &DispatchCtx, params: &Value) -> Result<Value, Bridg
     let to = string_array(required(params, "to")?, "to")?;
     let cc = string_array(required(params, "cc")?, "cc")?;
     let bcc = string_array(required(params, "bcc")?, "bcc")?;
-    let db_path = ctx.db_path.clone();
+
+    // Size / count caps (DoS guard): reject oversized payloads before
+    // they reach the writer (F4).
+    const SUBJECT_MAX: usize = 1024;
+    const BODY_MAX: usize = 1_048_576;
+    const RECIPIENTS_MAX: usize = 100;
+    if subject.len() > SUBJECT_MAX {
+        return Err(validation(format!("subject exceeds {SUBJECT_MAX} bytes")));
+    }
+    if body.len() > BODY_MAX {
+        return Err(validation(format!("body exceeds {BODY_MAX} bytes")));
+    }
+    for (name, list) in [("to", &to), ("cc", &cc), ("bcc", &bcc)] {
+        if list.len() > RECIPIENTS_MAX {
+            return Err(validation(format!(
+                "{name} exceeds {RECIPIENTS_MAX} recipients"
+            )));
+        }
+    }
+
+    let payload = DraftPayload {
+        account_id,
+        subject,
+        body,
+        to,
+        cc,
+        bcc,
+    };
     let id = blocking(move || {
-        let conn = mailslate_core::infra::db::open_rw(&db_path)
-            .map_err(|err| BridgeError::new(ErrorKind::Storage, format!("open rw: {err}")))?;
-        save_draft(
-            &ctx.writer,
-            &conn,
-            &DraftPayload {
-                account_id,
-                subject,
-                body,
-                to,
-                cc,
-                bcc,
-            },
-        )
-        .map_err(|err| BridgeError::new(ErrorKind::Storage, format!("save_draft: {err}")))
+        save_draft(&ctx.writer, &payload)
+            .map_err(|err| BridgeError::new(ErrorKind::Storage, format!("save_draft: {err}")))
     })?;
     Ok(json!({ "id": id }))
 }
@@ -1045,9 +1059,10 @@ fn list_drafts_dispatch(ctx: &DispatchCtx, params: &Value) -> Result<Value, Brid
     Ok(json!({ "drafts": items, "total": items.len() }))
 }
 
-/// Loads one draft by id; replies with the draft payload or `{}` when
-/// absent (PRD F5.4).
+/// Loads one draft by id for `account_id`; replies with the draft
+/// payload or `{}` when absent or not owned by the account (PRD F5.4).
 fn load_draft_dispatch(ctx: &DispatchCtx, params: &Value) -> Result<Value, BridgeError> {
+    let account_id = account_id(params)?;
     let id = required(params, "id")?
         .as_i64()
         .ok_or_else(|| validation("id must be an integer"))?;
@@ -1056,7 +1071,7 @@ fn load_draft_dispatch(ctx: &DispatchCtx, params: &Value) -> Result<Value, Bridg
             .reader
             .acquire()
             .map_err(|err| BridgeError::new(ErrorKind::Internal, format!("read pool: {err}")))?;
-        load_draft(&conn, id)
+        load_draft(&conn, account_id, id)
             .map_err(|err| BridgeError::new(ErrorKind::Storage, format!("load_draft: {err}")))
     })?;
     match draft {
@@ -1073,8 +1088,9 @@ fn load_draft_dispatch(ctx: &DispatchCtx, params: &Value) -> Result<Value, Bridg
     }
 }
 
-/// Deletes one draft by id (PRD F5.4).
+/// Deletes one draft by id for `account_id` (PRD F5.4).
 fn delete_draft_dispatch(ctx: &DispatchCtx, params: &Value) -> Result<Value, BridgeError> {
+    let account_id = account_id(params)?;
     let id = required(params, "id")?
         .as_i64()
         .ok_or_else(|| validation("id must be an integer"))?;
@@ -1082,7 +1098,7 @@ fn delete_draft_dispatch(ctx: &DispatchCtx, params: &Value) -> Result<Value, Bri
     blocking(move || {
         let conn = mailslate_core::infra::db::open_rw(&db_path)
             .map_err(|err| BridgeError::new(ErrorKind::Storage, format!("open rw: {err}")))?;
-        delete_draft(&ctx.writer, &conn, id)
+        delete_draft(&ctx.writer, &conn, account_id, id)
             .map_err(|err| BridgeError::new(ErrorKind::Storage, format!("delete_draft: {err}")))
     })?;
     Ok(json!({ "ok": true }))
@@ -1159,15 +1175,18 @@ fn optional(params: &Value, key: &str) -> Result<Option<String>, BridgeError> {
 }
 
 fn string_array(params: &Value, key: &str) -> Result<Vec<String>, BridgeError> {
-    params
+    let arr = params
         .get(key)
         .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str().map(str::to_string))
-                .collect()
-        })
-        .ok_or_else(|| validation(format!("missing string array field: {key}")))
+        .ok_or_else(|| validation(format!("missing string array field: {key}")))?;
+    let mut out = Vec::with_capacity(arr.len());
+    for v in arr {
+        match v {
+            Value::String(s) => out.push(s.clone()),
+            _ => return Err(validation(format!("{key} must contain only strings"))),
+        }
+    }
+    Ok(out)
 }
 
 fn port(params: &Value, key: &str) -> Result<u16, BridgeError> {

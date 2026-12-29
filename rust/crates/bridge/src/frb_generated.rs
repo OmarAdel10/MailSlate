@@ -291,12 +291,14 @@ fn wire__crate__api__drafts__delete_draft_impl(
             };
             let mut deserializer =
                 flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_account_id = <i64>::sse_decode(&mut deserializer);
             let api_id = <i64>::sse_decode(&mut deserializer);
             deserializer.end();
             move |context| async move {
                 transform_result_sse::<_, crate::api::system::DaemonError>(
                     (move || async move {
-                        let output_ok = crate::api::drafts::delete_draft(api_id).await?;
+                        let output_ok =
+                            crate::api::drafts::delete_draft(api_account_id, api_id).await?;
                         std::result::Result::Ok(output_ok)
                     })()
                     .await,
@@ -680,12 +682,14 @@ fn wire__crate__api__drafts__load_draft_impl(
             };
             let mut deserializer =
                 flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_account_id = <i64>::sse_decode(&mut deserializer);
             let api_id = <i64>::sse_decode(&mut deserializer);
             deserializer.end();
             move |context| async move {
                 transform_result_sse::<_, crate::api::system::DaemonError>(
                     (move || async move {
-                        let output_ok = crate::api::drafts::load_draft(api_id).await?;
+                        let output_ok =
+                            crate::api::drafts::load_draft(api_account_id, api_id).await?;
                         std::result::Result::Ok(output_ok)
                     })()
                     .await,

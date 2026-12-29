@@ -106,7 +106,10 @@ abstract class RustLibApi extends BaseApi {
 
   Future<DaemonStatus> crateApiSystemDaemonStatus();
 
-  Future<void> crateApiDraftsDeleteDraft({required PlatformInt64 id});
+  Future<void> crateApiDraftsDeleteDraft({
+    required PlatformInt64 accountId,
+    required PlatformInt64 id,
+  });
 
   Future<AttachmentList> crateApiReaderGetAttachments({
     required PlatformInt64 messageId,
@@ -151,7 +154,10 @@ abstract class RustLibApi extends BaseApi {
     PlatformInt64? lastId,
   });
 
-  Future<DraftPayload?> crateApiDraftsLoadDraft({required PlatformInt64 id});
+  Future<DraftPayload?> crateApiDraftsLoadDraft({
+    required PlatformInt64 accountId,
+    required PlatformInt64 id,
+  });
 
   Future<void> crateApiReaderMarkRead({
     required PlatformInt64 accountId,
@@ -392,11 +398,15 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       const TaskConstMeta(debugName: "daemon_status", argNames: []);
 
   @override
-  Future<void> crateApiDraftsDeleteDraft({required PlatformInt64 id}) {
+  Future<void> crateApiDraftsDeleteDraft({
+    required PlatformInt64 accountId,
+    required PlatformInt64 id,
+  }) {
     return handler.executeNormal(
       NormalTask(
         callFfi: (port_) {
           final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_i_64(accountId, serializer);
           sse_encode_i_64(id, serializer);
           pdeCallFfi(
             generalizedFrbRustBinding,
@@ -410,14 +420,16 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           decodeErrorData: sse_decode_daemon_error,
         ),
         constMeta: kCrateApiDraftsDeleteDraftConstMeta,
-        argValues: [id],
+        argValues: [accountId, id],
         apiImpl: this,
       ),
     );
   }
 
-  TaskConstMeta get kCrateApiDraftsDeleteDraftConstMeta =>
-      const TaskConstMeta(debugName: "delete_draft", argNames: ["id"]);
+  TaskConstMeta get kCrateApiDraftsDeleteDraftConstMeta => const TaskConstMeta(
+    debugName: "delete_draft",
+    argNames: ["accountId", "id"],
+  );
 
   @override
   Future<AttachmentList> crateApiReaderGetAttachments({
@@ -729,11 +741,15 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       );
 
   @override
-  Future<DraftPayload?> crateApiDraftsLoadDraft({required PlatformInt64 id}) {
+  Future<DraftPayload?> crateApiDraftsLoadDraft({
+    required PlatformInt64 accountId,
+    required PlatformInt64 id,
+  }) {
     return handler.executeNormal(
       NormalTask(
         callFfi: (port_) {
           final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_i_64(accountId, serializer);
           sse_encode_i_64(id, serializer);
           pdeCallFfi(
             generalizedFrbRustBinding,
@@ -747,14 +763,16 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           decodeErrorData: sse_decode_daemon_error,
         ),
         constMeta: kCrateApiDraftsLoadDraftConstMeta,
-        argValues: [id],
+        argValues: [accountId, id],
         apiImpl: this,
       ),
     );
   }
 
-  TaskConstMeta get kCrateApiDraftsLoadDraftConstMeta =>
-      const TaskConstMeta(debugName: "load_draft", argNames: ["id"]);
+  TaskConstMeta get kCrateApiDraftsLoadDraftConstMeta => const TaskConstMeta(
+    debugName: "load_draft",
+    argNames: ["accountId", "id"],
+  );
 
   @override
   Future<void> crateApiReaderMarkRead({

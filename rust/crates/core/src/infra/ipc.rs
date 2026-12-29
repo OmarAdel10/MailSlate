@@ -408,16 +408,24 @@ impl Client {
             .await
     }
 
-    /// Loads one draft by id; replies with the draft payload or `{}`
-    /// when absent (M4 F5.4).
-    pub async fn load_draft(&mut self, id: i64) -> Result<Value, BridgeError> {
-        self.request(methods::LOAD_DRAFT, json!({ "id": id })).await
+    /// Loads one draft by id for `account_id`; replies with the draft
+    /// payload or `{}` when absent or not owned (M4 F5.4).
+    pub async fn load_draft(&mut self, account_id: i64, id: i64) -> Result<Value, BridgeError> {
+        self.request(
+            methods::LOAD_DRAFT,
+            json!({ "account_id": account_id, "id": id }),
+        )
+        .await
     }
 
-    /// Deletes one draft by id; replies with `{ ok: true }` (M4 F5.4).
-    pub async fn delete_draft(&mut self, id: i64) -> Result<Value, BridgeError> {
-        self.request(methods::DELETE_DRAFT, json!({ "id": id }))
-            .await
+    /// Deletes one draft by id for `account_id`; replies with
+    /// `{ ok: true }` (M4 F5.4).
+    pub async fn delete_draft(&mut self, account_id: i64, id: i64) -> Result<Value, BridgeError> {
+        self.request(
+            methods::DELETE_DRAFT,
+            json!({ "account_id": account_id, "id": id }),
+        )
+        .await
     }
 
     /// Overrides the per-request timeout; tests use short values.

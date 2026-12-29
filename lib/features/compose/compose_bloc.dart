@@ -73,8 +73,16 @@ class ComposeBloc extends Bloc<ComposeEvent, ComposeState> {
     ComposeLoadDraftRequested event,
     Emitter<ComposeState> emit,
   ) async {
+    final accountId = state.selectedAccountId;
+    if (accountId == null) {
+      emit(state.copyWith(draftFailure: 'Choose a sending account'));
+      return;
+    }
     try {
-      final draft = await _client.loadDraft(id: event.draftId);
+      final draft = await _client.loadDraft(
+        accountId: accountId,
+        id: event.draftId,
+      );
       if (emit.isDone) return;
       if (draft == null) {
         emit(state.copyWith(draftFailure: 'Draft no longer exists'));
@@ -117,7 +125,8 @@ class ComposeBloc extends Bloc<ComposeEvent, ComposeState> {
         bcc: event.bcc ?? state.bcc,
         selectedAccountId: event.accountId ?? state.selectedAccountId,
         sendFailure: event.clearSendFailure ? null : state.sendFailure,
-        sendQueued: event.clearSendFailure ? false : state.sendQueued,
+        sendQueued: event.clearSendQueued ? false : state.sendQueued,
+        discardFailure: event.clearDiscardFailure ? null : state.discardFailure,
       ),
     );
     _restartAutosaveTimer();
@@ -128,10 +137,20 @@ class ComposeBloc extends Bloc<ComposeEvent, ComposeState> {
     Emitter<ComposeState> emit,
   ) async {
     if (state.saving) return;
+    final accountId = state.selectedAccountId;
+    if (accountId == null) {
+      emit(
+        state.copyWith(
+          saving: false,
+          autosaveFailure: 'Choose a sending account',
+        ),
+      );
+      return;
+    }
     emit(state.copyWith(saving: true, autosaveFailure: null));
     try {
       final id = await _client.saveDraft(
-        accountId: state.selectedAccountId ?? 0,
+        accountId: accountId,
         subject: state.subject,
         body: state.body,
         to: state.to,
@@ -145,7 +164,7 @@ class ComposeBloc extends Bloc<ComposeEvent, ComposeState> {
           pendingDraftId: id,
           draft: DraftPayload(
             id: id,
-            accountId: state.selectedAccountId ?? 0,
+            accountId: accountId,
             subject: state.subject,
             body: state.body,
             to: List.from(state.to),
@@ -169,6 +188,11 @@ class ComposeBloc extends Bloc<ComposeEvent, ComposeState> {
     Emitter<ComposeState> emit,
   ) async {
     if (state.sending) return;
+    final accountId = state.selectedAccountId;
+    if (accountId == null) {
+      emit(state.copyWith(sendFailure: 'Choose a sending account'));
+      return;
+    }
     final validationError = _validate();
     if (validationError != null) {
       emit(state.copyWith(sendFailure: validationError));
@@ -176,17 +200,16 @@ class ComposeBloc extends Bloc<ComposeEvent, ComposeState> {
     }
     emit(state.copyWith(sending: true, sendFailure: null));
     try {
-      // First autosave the draft, then push a `send` outbox op.
+      // Autosave the draft first; ST4's outbox drainer pushes the `send`
+      // op and sends via SMTP (PRD F5.6, deferred to ST4).
       await _client.saveDraft(
-        accountId: state.selectedAccountId ?? 0,
+        accountId: accountId,
         subject: state.subject,
         body: state.body,
         to: state.to,
         cc: state.cc,
         bcc: state.bcc,
       );
-      // TODO(ST4): push a `send` outbox op; ST4's outbox drainer sends via SMTP.
-      // For ST3 the message is durably queued as a draft; the send op lands in ST4.
       if (emit.isDone) return;
       emit(state.copyWith(sending: false, sendQueued: true));
     } on AppFailure catch (failure) {
@@ -204,10 +227,27 @@ class ComposeBloc extends Bloc<ComposeEvent, ComposeState> {
     Emitter<ComposeState> emit,
   ) async {
     if (state.pendingDraftId != null) {
+      final accountId = state.selectedAccountId;
+      final draftId = state.pendingDraftId!;
       try {
-        await _client.deleteDraft(id: state.pendingDraftId!);
-      } catch (_) {
-        // Best-effort: the draft may already be gone.
+        if (accountId != null) {
+          await _client.deleteDraft(accountId: accountId, id: draftId);
+        }
+      } on AppFailure catch (failure) {
+        if (emit.isDone) return;
+        // Surface the failure so the user knows the draft was not
+        // discarded; keep the composer open (USER_FLOW §6).
+        emit(state.copyWith(discardFailure: failure.message));
+        return;
+      } catch (error, stackTrace) {
+        logError(
+          'compose_discard_failed',
+          error: error,
+          stackTrace: stackTrace,
+        );
+        if (emit.isDone) return;
+        emit(state.copyWith(discardFailure: 'Discard failed'));
+        return;
       }
     }
     emit(const ComposeState());
@@ -264,6 +304,8 @@ final class ComposeFieldChanged extends ComposeEvent {
     this.bcc,
     this.accountId,
     this.clearSendFailure = false,
+    this.clearSendQueued = false,
+    this.clearDiscardFailure = false,
   });
   final String? subject;
   final String? body;
@@ -274,6 +316,12 @@ final class ComposeFieldChanged extends ComposeEvent {
 
   /// Clears the send failure display on the next state emission.
   final bool clearSendFailure;
+
+  /// Clears the send-queued flag on the next state emission.
+  final bool clearSendQueued;
+
+  /// Clears the discard failure display on the next state emission.
+  final bool clearDiscardFailure;
 }
 
 /// Autosave timer fired: persist the current draft to the outbox.
@@ -316,6 +364,7 @@ final class ComposeState {
     this.draftFailure,
     this.autosaveFailure,
     this.sendFailure,
+    this.discardFailure,
   });
 
   /// Connected accounts for the account selector.
@@ -354,6 +403,7 @@ final class ComposeState {
   final String? draftFailure;
   final String? autosaveFailure;
   final String? sendFailure;
+  final String? discardFailure;
 
   ComposeState copyWith({
     List<AccountSummary>? accounts,
@@ -380,6 +430,8 @@ final class ComposeState {
     bool clearAutosaveFailure = false,
     String? sendFailure,
     bool clearSendFailure = false,
+    String? discardFailure,
+    bool clearDiscardFailure = false,
   }) {
     return ComposeState(
       accounts: accounts ?? this.accounts,
@@ -406,6 +458,9 @@ final class ComposeState {
           ? null
           : autosaveFailure ?? this.autosaveFailure,
       sendFailure: clearSendFailure ? null : sendFailure ?? this.sendFailure,
+      discardFailure: clearDiscardFailure
+          ? null
+          : discardFailure ?? this.discardFailure,
     );
   }
 
@@ -429,7 +484,8 @@ final class ComposeState {
           loadFailure == other.loadFailure &&
           draftFailure == other.draftFailure &&
           autosaveFailure == other.autosaveFailure &&
-          sendFailure == other.sendFailure;
+          sendFailure == other.sendFailure &&
+          discardFailure == other.discardFailure;
 
   static bool _sameStringList(List<String> a, List<String> b) {
     if (a.length != b.length) return false;
@@ -464,5 +520,6 @@ final class ComposeState {
       loadFailure.hashCode ^
       draftFailure.hashCode ^
       autosaveFailure.hashCode ^
-      sendFailure.hashCode;
+      sendFailure.hashCode ^
+      discardFailure.hashCode;
 }

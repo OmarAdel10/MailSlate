@@ -62,10 +62,14 @@ pub async fn list_drafts(account_id: i64) -> Result<Vec<DraftSummary>, DaemonErr
         .collect()
 }
 
-/// Loads one draft by id, or None when it does not exist (PRD F5.4).
-pub async fn load_draft(id: i64) -> Result<Option<DraftPayload>, DaemonError> {
+/// Loads one draft by id for `account_id`, or None when it does not
+/// exist or is not owned by the account (PRD F5.4).
+pub async fn load_draft(account_id: i64, id: i64) -> Result<Option<DraftPayload>, DaemonError> {
     let mut client = connect().await?;
-    let reply = client.load_draft(id).await.map_err(DaemonError::from)?;
+    let reply = client
+        .load_draft(account_id, id)
+        .await
+        .map_err(DaemonError::from)?;
     if reply.as_object().is_none_or(|m| m.is_empty()) {
         return Ok(None);
     }
@@ -80,10 +84,13 @@ pub async fn load_draft(id: i64) -> Result<Option<DraftPayload>, DaemonError> {
     }))
 }
 
-/// Deletes one draft by id (PRD F5.4).
-pub async fn delete_draft(id: i64) -> Result<(), DaemonError> {
+/// Deletes one draft by id for `account_id` (PRD F5.4).
+pub async fn delete_draft(account_id: i64, id: i64) -> Result<(), DaemonError> {
     let mut client = connect().await?;
-    client.delete_draft(id).await.map_err(DaemonError::from)?;
+    client
+        .delete_draft(account_id, id)
+        .await
+        .map_err(DaemonError::from)?;
     Ok(())
 }
 
@@ -122,14 +129,30 @@ fn field_i64(row: &Value, key: &str) -> Result<i64, DaemonError> {
 }
 
 fn string_array(row: &Value, key: &str) -> Result<Vec<String>, DaemonError> {
-    row.get(key)
+    let arr = row
+        .get(key)
         .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str().map(str::to_string))
-                .collect()
-        })
-        .ok_or_else(|| internal(format!("draft field {key} is malformed")))
+        .ok_or_else(|| internal(format!("draft field {key} is malformed")))?;
+    let mut out = Vec::with_capacity(arr.len());
+    for v in arr {
+        match v {
+            Value::String(s) => out.push(s.clone()),
+            _ => {
+                return Err(validation(format!(
+                    "draft field {key} must contain only strings"
+                )))
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn validation(message: impl Into<String>) -> DaemonError {
+    DaemonError {
+        kind: "validation".to_string(),
+        message: message.into(),
+        retryable: false,
+    }
 }
 
 fn internal(message: impl Into<String>) -> DaemonError {
@@ -296,7 +319,7 @@ mod tests {
         let recorded = Recorded::default();
         let daemon = fake_daemon(&recorded, Behavior::Normal).await;
 
-        let draft = load_draft(1)
+        let draft = load_draft(1, 1)
             .await
             .expect("load draft")
             .expect("draft exists");
@@ -313,9 +336,10 @@ mod tests {
         let recorded = Recorded::default();
         let daemon = fake_daemon(&recorded, Behavior::Normal).await;
 
-        delete_draft(1).await.expect("delete draft");
+        delete_draft(1, 1).await.expect("delete draft");
 
         let params = recorded_request(&recorded, methods::DELETE_DRAFT);
+        assert_eq!(params["account_id"], json!(1));
         assert_eq!(params["id"], json!(1));
 
         daemon.restore();
