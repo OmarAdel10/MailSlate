@@ -928,6 +928,7 @@ fn wire__crate__api__drafts__send_draft_impl(
             let api_cc = <Vec<String>>::sse_decode(&mut deserializer);
             let api_bcc = <Vec<String>>::sse_decode(&mut deserializer);
             let api_draft_id = <Option<i64>>::sse_decode(&mut deserializer);
+            let api_idempotency_key = <Option<String>>::sse_decode(&mut deserializer);
             deserializer.end();
             move |context| async move {
                 transform_result_sse::<_, crate::api::system::DaemonError>(
@@ -940,6 +941,7 @@ fn wire__crate__api__drafts__send_draft_impl(
                             api_cc,
                             api_bcc,
                             api_draft_id,
+                            api_idempotency_key,
                         )
                         .await?;
                         std::result::Result::Ok(output_ok)

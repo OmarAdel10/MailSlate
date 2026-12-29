@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math';
 
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:mailslate/core/ffi/client.dart';
@@ -18,6 +19,13 @@ class ComposeBloc extends Bloc<ComposeEvent, ComposeState> {
   /// for [accountId] (account selector pre-picked).
   ComposeBloc(this._client, {int? draftId, int? accountId})
     : super(const ComposeState()) {
+    // A draft can only be resumed under its owning account — require
+    // accountId when draftId is provided so we never load under the
+    // retargetable selectedAccountId or accounts.first (Fix #5: IDOR
+    // / spurious "Draft no longer exists").
+    if (draftId != null && accountId == null) {
+      throw ArgumentError('accountId is required when resuming a draftId');
+    }
     on<ComposeLoadRequested>(_onLoadRequested);
     on<ComposeLoadDraftRequested>(_onLoadDraftRequested);
     on<ComposeFieldChanged>(_onFieldChanged);
@@ -42,6 +50,12 @@ class ComposeBloc extends Bloc<ComposeEvent, ComposeState> {
   final FfiClient _client;
 
   Timer? _autosaveTimer;
+
+  /// Client-generated idempotency nonce for the current send (PRD F9.5
+  /// no-duplicate-sends). Generated once per send attempt; the writer
+  /// dedups on it so a retry never creates a second `send` row.
+  final Random _random = Random();
+  String? _sendNonce;
 
   @override
   Future<void> close() async {
@@ -216,6 +230,10 @@ class ComposeBloc extends Bloc<ComposeEvent, ComposeState> {
         draftId: state.pendingDraftId,
       );
       if (emit.isDone) return;
+      // Idempotency nonce: generated once per send attempt, deduped by
+      // the writer so a retry never creates a second `send` row (PRD F9.5).
+      _sendNonce =
+          '${DateTime.now().millisecondsSinceEpoch}-${_random.nextInt(1 << 30)}';
       await _client.sendDraft(
         accountId: accountId,
         subject: state.subject,
@@ -224,6 +242,7 @@ class ComposeBloc extends Bloc<ComposeEvent, ComposeState> {
         cc: state.cc,
         bcc: state.bcc,
         draftId: state.pendingDraftId,
+        idempotencyKey: _sendNonce,
       );
       if (emit.isDone) return;
       emit(state.copyWith(sending: false, sendQueued: true));

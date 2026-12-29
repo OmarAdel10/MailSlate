@@ -100,6 +100,7 @@ pub async fn delete_draft(account_id: i64, id: i64) -> Result<(), DaemonError> {
 /// Queues a composer draft for sending as an outbox `send` op (PRD F5.6).
 /// Returns the outbox row id; ST4's outbox drainer picks it up and sends
 /// via SMTP. When `draft_id` is `Some`, the send is scoped to that draft.
+#[allow(clippy::too_many_arguments)]
 pub async fn send_draft(
     account_id: i64,
     subject: String,
@@ -108,10 +109,20 @@ pub async fn send_draft(
     cc: Vec<String>,
     bcc: Vec<String>,
     draft_id: Option<i64>,
+    idempotency_key: Option<String>,
 ) -> Result<i64, DaemonError> {
     let mut client = connect().await?;
     let reply = client
-        .send_draft(account_id, &subject, &body, &to, &cc, &bcc, draft_id)
+        .send_draft(
+            account_id,
+            &subject,
+            &body,
+            &to,
+            &cc,
+            &bcc,
+            draft_id,
+            idempotency_key.as_deref(),
+        )
         .await
         .map_err(DaemonError::from)?;
     reply
@@ -195,7 +206,7 @@ mod tests {
     use crate::api::system::tests::ENV_LOCK;
     use mailslate_protocol::async_io::{read_json_frame_async, write_json_frame_async};
     use mailslate_protocol::message::{Request, Response};
-    use mailslate_protocol::{methods, BridgeError, ErrorKind, PROTOCOL_VERSION};
+    use mailslate_protocol::methods;
     use serde_json::json;
     use std::sync::{Arc, Mutex};
     use tokio::net::UnixListener;
@@ -226,6 +237,7 @@ mod tests {
                 "bcc": [],
             }),
             methods::DELETE_DRAFT => json!({ "ok": true }),
+            methods::SEND_DRAFT => json!({ "id": 42 }),
             _ => json!({}),
         }
     }

@@ -445,6 +445,7 @@ impl Client {
         cc: &[String],
         bcc: &[String],
         draft_id: Option<i64>,
+        idempotency_key: Option<&str>,
     ) -> Result<Value, BridgeError> {
         self.request(
             methods::SEND_DRAFT,
@@ -456,6 +457,7 @@ impl Client {
                 "cc": cc,
                 "bcc": bcc,
                 "draft_id": draft_id,
+                "idempotency_key": idempotency_key,
             }),
         )
         .await

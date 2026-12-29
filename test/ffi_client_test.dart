@@ -60,6 +60,7 @@ class FakeRustLibApi extends RustLibApi {
   /// Captured send-draft arguments.
   DraftPayload? lastSendDraft;
   int? lastSendDraftAccountId;
+  String? lastSendDraftIdempotencyKey;
 
   /// Whether abort-oauth-account was called.
   bool abortCalled = false;
@@ -417,6 +418,7 @@ class FakeRustLibApi extends RustLibApi {
     required List<String> cc,
     required List<String> bcc,
     PlatformInt64? draftId,
+    String? idempotencyKey,
   }) async {
     lastSendDraft = DraftPayload(
       id: draftId ?? 43,
@@ -428,6 +430,7 @@ class FakeRustLibApi extends RustLibApi {
       bcc: List.from(bcc),
     );
     lastSendDraftAccountId = accountId;
+    lastSendDraftIdempotencyKey = idempotencyKey;
     return 43;
   }
 }
@@ -798,5 +801,35 @@ void main() {
     await const FfiClient().deleteDraft(accountId: 1, id: 3);
     expect(api.lastDeleteDraftAccountId, 1);
     expect(api.lastDeleteDraftId, 3);
+  });
+
+  test('sendDraft forwards fields and returns row id', () async {
+    final id = await const FfiClient().sendDraft(
+      accountId: 1,
+      subject: 'Send me',
+      body: 'Body text',
+      to: const ['alice@example.com'],
+      cc: const [],
+      bcc: const [],
+    );
+    expect(id, 43);
+    expect(api.lastSendDraft?.accountId, 1);
+    expect(api.lastSendDraft?.subject, 'Send me');
+    expect(api.lastSendDraft?.to, const ['alice@example.com']);
+  });
+
+  test('sendDraft passes draftId and idempotencyKey through', () async {
+    await const FfiClient().sendDraft(
+      accountId: 1,
+      subject: 'Send me',
+      body: 'Body text',
+      to: const [],
+      cc: const [],
+      bcc: const [],
+      draftId: 7,
+      idempotencyKey: 'nonce-123',
+    );
+    expect(api.lastSendDraft?.id, 7);
+    expect(api.lastSendDraftIdempotencyKey, 'nonce-123');
   });
 }

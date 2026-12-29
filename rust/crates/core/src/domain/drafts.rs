@@ -85,6 +85,7 @@ pub fn save_draft(
         target_message_id: None,
         target_thread_id: None,
         id: draft_id,
+        idempotency_key: None,
         id_tx: Some(id_tx),
     })?;
     writer.flush()?;
@@ -109,6 +110,7 @@ pub fn send_draft(
     writer: &WriterActor,
     payload: &DraftPayload,
     draft_id: Option<i64>,
+    idempotency_key: Option<String>,
 ) -> Result<i64, DraftError> {
     let (id_tx, id_rx) = mpsc::channel();
     writer.enqueue(WriteOp::OutboxPush {
@@ -126,6 +128,7 @@ pub fn send_draft(
         target_message_id: draft_id,
         target_thread_id: None,
         id: None,
+        idempotency_key,
         id_tx: Some(id_tx),
     })?;
     writer.flush()?;
@@ -430,5 +433,311 @@ mod tests {
                 .expect("load after delete")
                 .is_none()
         );
+    }
+
+    /// C1: save_draft(Some) re-saves an existing draft in place — no PK
+    /// conflict, no duplicate row, same id returned.
+    #[test]
+    fn save_draft_re_saves_existing_draft_in_place() {
+        let dir = migrated_dir();
+        let db_path = dir.path().join(DB_FILE_NAME);
+        let writer = WriterActor::spawn(db_path.as_path());
+        let conn = open_readonly(&db_path).expect("open");
+
+        let id = save_draft(
+            &writer,
+            &DraftPayload {
+                account_id: 1,
+                subject: "Original".to_string(),
+                body: "Original body".to_string(),
+                to: vec!["alice@example.com".to_string()],
+                cc: vec![],
+                bcc: vec![],
+            },
+            None,
+        )
+        .expect("save draft");
+
+        // Re-save the same draft with different content.
+        let id2 = save_draft(
+            &writer,
+            &DraftPayload {
+                account_id: 1,
+                subject: "Updated".to_string(),
+                body: "Updated body".to_string(),
+                to: vec!["bob@example.com".to_string()],
+                cc: vec![],
+                bcc: vec![],
+            },
+            Some(id),
+        )
+        .expect("re-save draft");
+        assert_eq!(id2, id, "re-save must return the same id");
+
+        let loaded = load_draft(&conn, 1, id)
+            .expect("load draft")
+            .expect("draft exists");
+        assert_eq!(loaded.subject, "Updated");
+        assert_eq!(loaded.body, "Updated body");
+        assert_eq!(loaded.to, vec!["bob@example.com"]);
+
+        // Only one row exists (no duplicate from PK conflict).
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM outbox WHERE id = ?1", [id], |row| {
+                row.get(0)
+            })
+            .expect("count rows");
+        assert_eq!(count, 1, "no duplicate outbox row after re-save");
+    }
+
+    /// C1: save_draft(Some) rejects ownership mismatch — id channel gets -1.
+    #[test]
+    fn save_draft_rejects_ownership_mismatch() {
+        let dir = migrated_dir();
+        let db_path = dir.path().join(DB_FILE_NAME);
+        let writer = WriterActor::spawn(db_path.as_path());
+        let conn = open_readonly(&db_path).expect("open");
+
+        // Seed a second account.
+        let mut conn2 = open_rw(&db_path).expect("open rw");
+        conn2.execute(
+            "INSERT INTO accounts(
+                id, display_name, email, provider, imap_host, imap_port,
+                imap_security, smtp_host, smtp_port, smtp_security,
+                auth_type, created_at
+             ) VALUES (?1, 'Two', 'two@example.com', 'imap',
+                'imap.example.com', 993, 'tls',
+                'smtp.example.com', 465, 'tls', 'password', 0)",
+            [2],
+        )
+        .expect("seed account 2");
+        drop(conn2);
+
+        let id = save_draft(
+            &writer,
+            &DraftPayload {
+                account_id: 1,
+                subject: "Owned by 1".to_string(),
+                body: "x".to_string(),
+                to: vec![],
+                cc: vec![],
+                bcc: vec![],
+            },
+            None,
+        )
+        .expect("save draft as account 1");
+
+        // Account 2 must not be able to re-save account 1's draft.
+        let result = save_draft(
+            &writer,
+            &DraftPayload {
+                account_id: 2,
+                subject: "Hijacked".to_string(),
+                body: "y".to_string(),
+                to: vec![],
+                cc: vec![],
+                bcc: vec![],
+            },
+            Some(id),
+        );
+        assert!(result.is_err(), "ownership mismatch must be rejected");
+
+        // Draft unchanged under account 1.
+        let loaded = load_draft(&conn, 1, id)
+            .expect("load draft")
+            .expect("draft exists");
+        assert_eq!(loaded.subject, "Owned by 1");
+    }
+
+    /// C2: send_draft queues a `send` outbox op and returns the row id.
+    #[test]
+    fn send_draft_queues_send_op() {
+        let dir = migrated_dir();
+        let db_path = dir.path().join(DB_FILE_NAME);
+        let writer = WriterActor::spawn(db_path.as_path());
+        let conn = open_readonly(&db_path).expect("open");
+
+        let id = send_draft(
+            &writer,
+            &DraftPayload {
+                account_id: 1,
+                subject: "Send me".to_string(),
+                body: "Body".to_string(),
+                to: vec!["alice@example.com".to_string()],
+                cc: vec![],
+                bcc: vec![],
+            },
+            None,
+            None,
+        )
+        .expect("send draft");
+
+        assert!(id > 0, "send_draft must return a positive id");
+
+        // Verify the outbox row is a `send` op.
+        let kind: String = conn
+            .query_row("SELECT kind FROM outbox WHERE id = ?1", [id], |row| {
+                row.get(0)
+            })
+            .expect("query kind");
+        assert_eq!(kind, "send", "outbox op kind must be 'send'");
+
+        let target: Option<i64> = conn
+            .query_row(
+                "SELECT target_message_id FROM outbox WHERE id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .ok()
+            .flatten();
+        assert_eq!(
+            target, None,
+            "send with draft_id=None has no target_message_id"
+        );
+    }
+
+    /// C2: send_draft with draft_id sets target_message_id.
+    #[test]
+    fn send_draft_with_draft_id_sets_target_message_id() {
+        let dir = migrated_dir();
+        let db_path = dir.path().join(DB_FILE_NAME);
+        let writer = WriterActor::spawn(db_path.as_path());
+        let conn = open_readonly(&db_path).expect("open");
+
+        // First save a draft to reference.
+        let draft_id = save_draft(
+            &writer,
+            &DraftPayload {
+                account_id: 1,
+                subject: "Draft to send".to_string(),
+                body: "Body".to_string(),
+                to: vec![],
+                cc: vec![],
+                bcc: vec![],
+            },
+            None,
+        )
+        .expect("save draft");
+
+        let id = send_draft(
+            &writer,
+            &DraftPayload {
+                account_id: 1,
+                subject: "Send me".to_string(),
+                body: "Body".to_string(),
+                to: vec!["alice@example.com".to_string()],
+                cc: vec![],
+                bcc: vec![],
+            },
+            Some(draft_id),
+            None,
+        )
+        .expect("send draft");
+
+        let target: Option<i64> = conn
+            .query_row(
+                "SELECT target_message_id FROM outbox WHERE id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .expect("query target");
+        assert_eq!(
+            target,
+            Some(draft_id),
+            "target_message_id must reference the draft"
+        );
+    }
+
+    /// C2: send_draft with idempotency key dedups — second call returns same id.
+    #[test]
+    fn send_draft_idempotency_key_dedups() {
+        let dir = migrated_dir();
+        let db_path = dir.path().join(DB_FILE_NAME);
+        let writer = WriterActor::spawn(db_path.as_path());
+        let conn = open_readonly(&db_path).expect("open");
+
+        let key = "test-idempotency-key-1".to_string();
+
+        let id1 = send_draft(
+            &writer,
+            &DraftPayload {
+                account_id: 1,
+                subject: "Send me".to_string(),
+                body: "Body".to_string(),
+                to: vec![],
+                cc: vec![],
+                bcc: vec![],
+            },
+            None,
+            Some(key.clone()),
+        )
+        .expect("send draft 1");
+
+        let id2 = send_draft(
+            &writer,
+            &DraftPayload {
+                account_id: 1,
+                subject: "Different subject".to_string(),
+                body: "Different body".to_string(),
+                to: vec![],
+                cc: vec![],
+                bcc: vec![],
+            },
+            None,
+            Some(key),
+        )
+        .expect("send draft 2");
+
+        assert_eq!(id1, id2, "idempotency key must dedup to same id");
+
+        // Only one `send` row exists.
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM outbox WHERE kind = 'send'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("count send rows");
+        assert_eq!(count, 1, "no duplicate send row from idempotency dedup");
+    }
+
+    /// C2: send_draft with draft_id verifies ownership — wrong account rejected.
+    #[test]
+    fn send_draft_rejects_foreign_draft_id() {
+        let dir = migrated_dir();
+        let db_path = dir.path().join(DB_FILE_NAME);
+        let writer = WriterActor::spawn(db_path.as_path());
+        let _conn = open_readonly(&db_path).expect("open");
+
+        // Save a draft under account 1.
+        let draft_id = save_draft(
+            &writer,
+            &DraftPayload {
+                account_id: 1,
+                subject: "Owned by 1".to_string(),
+                body: "x".to_string(),
+                to: vec![],
+                cc: vec![],
+                bcc: vec![],
+            },
+            None,
+        )
+        .expect("save draft as account 1");
+
+        // Account 2 must not be able to send account 1's draft.
+        let result = send_draft(
+            &writer,
+            &DraftPayload {
+                account_id: 2,
+                subject: "Hijacked send".to_string(),
+                body: "y".to_string(),
+                to: vec![],
+                cc: vec![],
+                bcc: vec![],
+            },
+            Some(draft_id),
+            None,
+        );
+        assert!(result.is_err(), "foreign draft_id must be rejected");
     }
 }

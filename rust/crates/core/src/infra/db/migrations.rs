@@ -25,6 +25,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "narrow_imap_smtp_security",
         sql: include_str!("migrations/0002_narrow_imap_smtp_security.sql"),
     },
+    Migration {
+        version: 3,
+        name: "idempotency_key",
+        sql: include_str!("migrations/0003_idempotency_key.sql"),
+    },
 ];
 
 /// Errors while running migrations.
@@ -113,14 +118,14 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let mut conn = open_rw(&dir.path().join(DB_FILE_NAME)).expect("open");
         let version = run(&mut conn).expect("migrate");
-        assert_eq!(version, 2);
+        assert_eq!(version, 3);
         (dir, conn)
     }
 
     #[test]
     fn creates_schema_v1_and_is_idempotent() {
         let (_dir, mut conn) = migrated();
-        assert_eq!(schema_version(&conn).unwrap(), 2);
+        assert_eq!(schema_version(&conn).unwrap(), 3);
 
         let tables: Vec<String> = conn
             .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
@@ -134,7 +139,7 @@ mod tests {
         }
 
         // Re-running is a no-op.
-        assert_eq!(run(&mut conn).expect("re-run"), 2);
+        assert_eq!(run(&mut conn).expect("re-run"), 3);
     }
 
     #[test]
@@ -175,7 +180,7 @@ mod tests {
             err,
             MigrationError::TooNew {
                 found: 999,
-                supported: 2
+                supported: 3
             }
         ));
     }

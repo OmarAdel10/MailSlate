@@ -188,6 +188,7 @@ pub enum WriteOp {
         target_message_id: Option<i64>,
         target_thread_id: Option<i64>,
         id: Option<i64>,
+        idempotency_key: Option<String>,
         id_tx: Option<mpsc::Sender<i64>>,
     },
 
@@ -735,8 +736,45 @@ fn flush_batch(conn: &mut Connection, batch: &[WriteOp], on_error: &dyn Fn(Strin
                 target_message_id,
                 target_thread_id,
                 id,
+                idempotency_key,
                 id_tx,
             } => {
+                // Verify the account row exists — atomic with the write,
+                // no TOCTOU gap between a reader check and the writer txn.
+                let account_exists: Option<i64> = tx
+                    .query_row(
+                        "SELECT 1 FROM accounts WHERE id = ?1",
+                        [*account_id],
+                        |_| Ok(1),
+                    )
+                    .ok();
+                if account_exists.is_none() {
+                    on_error(format!("account {account_id} does not exist"));
+                    if let Some(tx_chan) = id_tx.as_ref() {
+                        let _ = tx_chan.send(-1);
+                    }
+                    continue;
+                }
+
+                // Idempotency: when `idempotency_key` is set, return the
+                // existing row id instead of inserting a duplicate send
+                // (PRD F9.5 no-duplicate-sends).
+                if let Some(key) = idempotency_key.as_ref() {
+                    let existing: Option<i64> = tx
+                        .query_row(
+                            "SELECT id FROM outbox WHERE idempotency_key = ?1 AND account_id = ?2",
+                            rusqlite::params![key, account_id],
+                            |row| row.get(0),
+                        )
+                        .ok();
+                    if let Some(existing_id) = existing {
+                        if let Some(tx_chan) = id_tx.as_ref() {
+                            let _ = tx_chan.send(existing_id);
+                        }
+                        continue;
+                    }
+                }
+
                 // Ownership check: when updating an existing draft
                 // (id: Some), verify the existing draft's account_id
                 // matches the payload's account_id — prevents IDOR
@@ -772,6 +810,40 @@ fn flush_batch(conn: &mut Connection, batch: &[WriteOp], on_error: &dyn Fn(Strin
                     }
                 }
 
+                // Ownership check for send ops: when target_message_id is
+                // set, verify the referenced save_draft row exists and is
+                // owned by this account — prevents ST4's drainer from
+                // reading another account's draft (IDOR/elevation).
+                if kind == "send"
+                    && let Some(target_id) = target_message_id.as_ref()
+                {
+                    let owned: Option<i64> = tx
+                        .query_row(
+                            "SELECT account_id FROM outbox WHERE id = ?1 AND kind = 'save_draft'",
+                            [*target_id],
+                            |row| row.get(0),
+                        )
+                        .ok();
+                    match owned {
+                        Some(existing_account_id) if existing_account_id != *account_id => {
+                            on_error(format!(
+                                "send draft {target_id} owned by account {existing_account_id}, not {account_id}"
+                            ));
+                            if let Some(tx_chan) = id_tx.as_ref() {
+                                let _ = tx_chan.send(-1);
+                            }
+                            continue;
+                        }
+                        None => {
+                            if let Some(tx_chan) = id_tx.as_ref() {
+                                let _ = tx_chan.send(-1);
+                            }
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+
                 // Claim the id inside the writer transaction so the
                 // claim and the insert are atomic (no cross-connection
                 // race, no mismatched id → row mapping). id is a global
@@ -803,14 +875,15 @@ fn flush_batch(conn: &mut Connection, batch: &[WriteOp], on_error: &dyn Fn(Strin
                         "INSERT INTO outbox(
                         id, account_id, kind, payload_json,
                         target_message_id, target_thread_id,
-                        created_at
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, unixepoch())
+                        idempotency_key, created_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, unixepoch())
                      ON CONFLICT(id) DO UPDATE SET
                          account_id = excluded.account_id,
                          kind = excluded.kind,
                          payload_json = excluded.payload_json,
                          target_message_id = excluded.target_message_id,
                          target_thread_id = excluded.target_thread_id,
+                         idempotency_key = excluded.idempotency_key,
                          created_at = unixepoch()",
                         rusqlite::params![
                             assigned_id,
@@ -819,6 +892,7 @@ fn flush_batch(conn: &mut Connection, batch: &[WriteOp], on_error: &dyn Fn(Strin
                             payload_json,
                             target_message_id,
                             target_thread_id,
+                            idempotency_key,
                         ],
                     )
                     .is_ok();
@@ -851,7 +925,7 @@ fn flush_batch(conn: &mut Connection, batch: &[WriteOp], on_error: &dyn Fn(Strin
                 match deleted {
                     Ok(0) => {
                         if let Some(tx_chan) = id_tx.as_ref() {
-                            let _ = tx_chan.send(-1);
+                            let _ = tx_chan.send(0);
                         }
                     }
                     Ok(n) => {
@@ -1567,6 +1641,324 @@ mod tests {
             !reported.lock().expect("report lock").is_empty(),
             "failure must reach the error hook"
         );
+    }
+
+    /// C4: OutboxPush id=None claims a fresh id and inserts a row.
+    #[test]
+    fn outbox_push_claims_id_and_inserts() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(super::super::DB_FILE_NAME);
+        let mut seed = crate::infra::db::open_rw(&path).expect("open seed");
+        migrations::run(&mut seed).expect("migrate seed");
+        // Seed an account for FK.
+        seed.execute(
+            "INSERT INTO accounts(id, display_name, email, provider, imap_host, imap_port,
+                imap_security, smtp_host, smtp_port, smtp_security, auth_type, created_at)
+             VALUES (?1, 'Seed', 'seed@example.com', 'imap',
+                'imap.example.com', 993, 'tls', 'smtp.example.com', 465, 'tls', 'password', 0)",
+            [1],
+        )
+        .expect("seed account");
+        drop(seed);
+
+        let (id_tx, id_rx) = std::sync::mpsc::channel();
+        let writer = WriterActor::spawn(&path);
+        enqueue(
+            &writer,
+            WriteOp::OutboxPush {
+                account_id: 1,
+                kind: "save_draft".into(),
+                payload_json: r#"{"subject":"hi"}"#.into(),
+                target_message_id: None,
+                target_thread_id: None,
+                id: None,
+                idempotency_key: None,
+                id_tx: Some(id_tx),
+            },
+        );
+        writer.flush().expect("flush");
+
+        let assigned = id_rx.recv().expect("id channel");
+        assert!(assigned > 0, "id must be positive, got {assigned}");
+
+        // Verify the row exists.
+        let conn = crate::infra::db::open_readonly(&path).expect("re-open");
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM outbox WHERE id = ?1",
+                [assigned],
+                |row| row.get(0),
+            )
+            .expect("count row");
+        assert_eq!(count, 1, "row must exist for claimed id");
+    }
+
+    /// C4: OutboxPush id=Some(existing) updates in place via ON CONFLICT.
+    #[test]
+    fn outbox_push_existing_id_updates_in_place() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(super::super::DB_FILE_NAME);
+        let mut seed = crate::infra::db::open_rw(&path).expect("open seed");
+        migrations::run(&mut seed).expect("migrate seed");
+        seed.execute(
+            "INSERT INTO accounts(id, display_name, email, provider, imap_host, imap_port,
+                imap_security, smtp_host, smtp_port, smtp_security, auth_type, created_at)
+             VALUES (?1, 'Seed', 'seed@example.com', 'imap',
+                'imap.example.com', 993, 'tls', 'smtp.example.com', 465, 'tls', 'password', 0)",
+            [1],
+        )
+        .expect("seed account");
+        drop(seed);
+
+        let (id_tx, id_rx) = std::sync::mpsc::channel();
+        let writer = WriterActor::spawn(&path);
+
+        // First insert.
+        enqueue(
+            &writer,
+            WriteOp::OutboxPush {
+                account_id: 1,
+                kind: "save_draft".into(),
+                payload_json: r#"{"subject":"first"}"#.into(),
+                target_message_id: None,
+                target_thread_id: None,
+                id: None,
+                idempotency_key: None,
+                id_tx: Some(id_tx.clone()),
+            },
+        );
+        writer.flush().expect("flush");
+        let id = id_rx.recv().expect("first id");
+        assert!(id > 0);
+
+        // Re-save with same id — ON CONFLICT updates.
+        let (id_tx2, id_rx2) = std::sync::mpsc::channel();
+        enqueue(
+            &writer,
+            WriteOp::OutboxPush {
+                account_id: 1,
+                kind: "save_draft".into(),
+                payload_json: r#"{"subject":"second"}"#.into(),
+                target_message_id: None,
+                target_thread_id: None,
+                id: Some(id),
+                idempotency_key: None,
+                id_tx: Some(id_tx2),
+            },
+        );
+        writer.flush().expect("flush");
+        let id2 = id_rx2.recv().expect("second id");
+        assert_eq!(id2, id, "re-save must return same id");
+
+        // Only one row, with updated payload.
+        let conn = crate::infra::db::open_readonly(&path).expect("re-open");
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM outbox", [], |row| row.get(0))
+            .expect("count rows");
+        assert_eq!(count, 1, "no duplicate row after ON CONFLICT update");
+
+        let payload: String = conn
+            .query_row(
+                "SELECT payload_json FROM outbox WHERE id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .expect("query payload");
+        assert!(
+            payload.contains("second"),
+            "payload must be updated: {payload}"
+        );
+    }
+
+    /// C4: OutboxPush id=Some with ownership mismatch returns -1.
+    #[test]
+    fn outbox_push_ownership_mismatch_returns_minus_one() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(super::super::DB_FILE_NAME);
+        let mut seed = crate::infra::db::open_rw(&path).expect("open seed");
+        migrations::run(&mut seed).expect("migrate seed");
+        seed.execute(
+            "INSERT INTO accounts(id, display_name, email, provider, imap_host, imap_port,
+                imap_security, smtp_host, smtp_port, smtp_security, auth_type, created_at)
+             VALUES (?1, 'Seed', 'seed@example.com', 'imap',
+                'imap.example.com', 993, 'tls', 'smtp.example.com', 465, 'tls', 'password', 0)",
+            [1],
+        )
+        .expect("seed account");
+        drop(seed);
+
+        let (id_tx, id_rx) = std::sync::mpsc::channel();
+        let writer = WriterActor::spawn(&path);
+
+        // Insert under account 1.
+        enqueue(
+            &writer,
+            WriteOp::OutboxPush {
+                account_id: 1,
+                kind: "save_draft".into(),
+                payload_json: r#"{"subject":"mine"}"#.into(),
+                target_message_id: None,
+                target_thread_id: None,
+                id: None,
+                idempotency_key: None,
+                id_tx: Some(id_tx.clone()),
+            },
+        );
+        writer.flush().expect("flush");
+        let id = id_rx.recv().expect("first id");
+        assert!(id > 0);
+
+        // Try to re-save under account 2 — must be rejected.
+        let (id_tx2, id_rx2) = std::sync::mpsc::channel();
+        enqueue(
+            &writer,
+            WriteOp::OutboxPush {
+                account_id: 2,
+                kind: "save_draft".into(),
+                payload_json: r#"{"subject":"hijacked"}"#.into(),
+                target_message_id: None,
+                target_thread_id: None,
+                id: Some(id),
+                idempotency_key: None,
+                id_tx: Some(id_tx2),
+            },
+        );
+        writer.flush().expect("flush");
+        let rejected = id_rx2.recv().expect("rejection id");
+        assert_eq!(rejected, -1, "ownership mismatch must return -1");
+
+        // Row unchanged under account 1.
+        let conn = crate::infra::db::open_readonly(&path).expect("re-open");
+        let payload: String = conn
+            .query_row(
+                "SELECT payload_json FROM outbox WHERE id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .expect("query payload");
+        assert!(
+            payload.contains("mine"),
+            "payload must be unchanged: {payload}"
+        );
+    }
+
+    /// C4: OutboxDelete returns rows-matched count.
+    #[test]
+    fn outbox_delete_returns_count() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(super::super::DB_FILE_NAME);
+        let mut seed = crate::infra::db::open_rw(&path).expect("open seed");
+        migrations::run(&mut seed).expect("migrate seed");
+        seed.execute(
+            "INSERT INTO accounts(id, display_name, email, provider, imap_host, imap_port,
+                imap_security, smtp_host, smtp_port, smtp_security, auth_type, created_at)
+             VALUES (?1, 'Seed', 'seed@example.com', 'imap',
+                'imap.example.com', 993, 'tls', 'smtp.example.com', 465, 'tls', 'password', 0)",
+            [1],
+        )
+        .expect("seed account");
+        drop(seed);
+
+        let (id_tx, id_rx) = std::sync::mpsc::channel();
+        let writer = WriterActor::spawn(&path);
+
+        // Insert a draft row.
+        enqueue(
+            &writer,
+            WriteOp::OutboxPush {
+                account_id: 1,
+                kind: "save_draft".into(),
+                payload_json: r#"{"subject":"to delete"}"#.into(),
+                target_message_id: None,
+                target_thread_id: None,
+                id: None,
+                idempotency_key: None,
+                id_tx: Some(id_tx.clone()),
+            },
+        );
+        writer.flush().expect("flush");
+        let id = id_rx.recv().expect("insert id");
+        assert!(id > 0);
+
+        // Delete existing row → count 1.
+        let (id_tx2, id_rx2) = std::sync::mpsc::channel();
+        enqueue(
+            &writer,
+            WriteOp::OutboxDelete {
+                id,
+                account_id: 1,
+                id_tx: Some(id_tx2),
+            },
+        );
+        writer.flush().expect("flush");
+        let deleted = id_rx2.recv().expect("delete count");
+        assert_eq!(deleted, 1, "delete must report 1 row matched");
+
+        // Row gone.
+        let conn = crate::infra::db::open_readonly(&path).expect("re-open");
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM outbox", [], |row| row.get(0))
+            .expect("count rows");
+        assert_eq!(count, 0, "row must be deleted");
+    }
+
+    /// C4: OutboxDelete wrong account → 0 matched (no deletion).
+    #[test]
+    fn outbox_delete_wrong_account_returns_zero() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(super::super::DB_FILE_NAME);
+        let mut seed = crate::infra::db::open_rw(&path).expect("open seed");
+        migrations::run(&mut seed).expect("migrate seed");
+        seed.execute(
+            "INSERT INTO accounts(id, display_name, email, provider, imap_host, imap_port,
+                imap_security, smtp_host, smtp_port, smtp_security, auth_type, created_at)
+             VALUES (?1, 'Seed', 'seed@example.com', 'imap',
+                'imap.example.com', 993, 'tls', 'smtp.example.com', 465, 'tls', 'password', 0)",
+            [1],
+        )
+        .expect("seed account");
+        drop(seed);
+
+        let (id_tx, id_rx) = std::sync::mpsc::channel();
+        let writer = WriterActor::spawn(&path);
+
+        // Insert under account 1.
+        enqueue(
+            &writer,
+            WriteOp::OutboxPush {
+                account_id: 1,
+                kind: "save_draft".into(),
+                payload_json: r#"{"subject":"mine"}"#.into(),
+                target_message_id: None,
+                target_thread_id: None,
+                id: None,
+                idempotency_key: None,
+                id_tx: Some(id_tx.clone()),
+            },
+        );
+        writer.flush().expect("flush");
+        let id = id_rx.recv().expect("insert id");
+
+        // Try to delete under account 2 → 0 matched.
+        let (id_tx2, id_rx2) = std::sync::mpsc::channel();
+        enqueue(
+            &writer,
+            WriteOp::OutboxDelete {
+                id,
+                account_id: 2,
+                id_tx: Some(id_tx2),
+            },
+        );
+        writer.flush().expect("flush");
+        let deleted = id_rx2.recv().expect("delete count");
+        assert_eq!(deleted, 0, "wrong account delete must report 0");
+
+        // Row still exists.
+        let conn = crate::infra::db::open_readonly(&path).expect("re-open");
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM outbox", [], |row| row.get(0))
+            .expect("count rows");
+        assert_eq!(count, 1, "row must not be deleted by wrong account");
     }
 
     fn conn_of(path: &std::path::Path) -> Connection {

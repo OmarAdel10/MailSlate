@@ -66,6 +66,7 @@ Future<PlatformInt64> sendDraft({
   required List<String> cc,
   required List<String> bcc,
   PlatformInt64? draftId,
+  String? idempotencyKey,
 }) => RustLib.instance.api.crateApiDraftsSendDraft(
   accountId: accountId,
   subject: subject,
@@ -74,6 +75,7 @@ Future<PlatformInt64> sendDraft({
   cc: cc,
   bcc: bcc,
   draftId: draftId,
+  idempotencyKey: idempotencyKey,
 );
 
 /// One draft payload, as the composer sends and receives it.

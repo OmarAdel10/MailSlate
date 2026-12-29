@@ -181,7 +181,9 @@ class _ShellViewState extends State<_ShellView> {
                           Expanded(
                             child: _composing
                                 ? ComposeScreen(
-                                    key: const Key('shell-compose-screen'),
+                                    key: ValueKey(
+                                      'compose-${_draftId ?? 'new'}',
+                                    ),
                                     onClose: _closeComposer,
                                     draftId: _draftId,
                                   )

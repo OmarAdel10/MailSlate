@@ -213,6 +213,7 @@ class FfiClient {
     required List<String> cc,
     required List<String> bcc,
     int? draftId,
+    String? idempotencyKey,
   }) => _guard(
     () => rust_drafts.sendDraft(
       accountId: accountId,
@@ -222,6 +223,7 @@ class FfiClient {
       cc: cc,
       bcc: bcc,
       draftId: draftId,
+      idempotencyKey: idempotencyKey,
     ),
   );
 

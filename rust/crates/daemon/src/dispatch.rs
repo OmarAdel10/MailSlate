@@ -1002,11 +1002,11 @@ fn mark_read_dispatch(ctx: &DispatchCtx, params: &Value) -> Result<Value, Bridge
 /// the outbox row id so the composer can resume it later (PRD F5.4).
 fn save_draft_dispatch(ctx: &DispatchCtx, params: &Value) -> Result<Value, BridgeError> {
     let account_id = account_id(params)?;
-    let subject = string(required(params, "subject")?, "subject")?;
-    let body = string(required(params, "body")?, "body")?;
-    let to = string_array(required(params, "to")?, "to")?;
-    let cc = string_array(required(params, "cc")?, "cc")?;
-    let bcc = string_array(required(params, "bcc")?, "bcc")?;
+    let subject = string(params, "subject")?;
+    let body = string(params, "body")?;
+    let to = string_array(params, "to")?;
+    let cc = string_array(params, "cc")?;
+    let bcc = string_array(params, "bcc")?;
     let draft_id = params.get("draft_id").and_then(Value::as_i64);
 
     // Size / count caps (DoS guard): reject oversized payloads before
@@ -1125,12 +1125,16 @@ fn delete_draft_dispatch(ctx: &DispatchCtx, params: &Value) -> Result<Value, Bri
 /// ST4's outbox drainer picks up `send` ops and sends via SMTP.
 fn send_draft_dispatch(ctx: &DispatchCtx, params: &Value) -> Result<Value, BridgeError> {
     let account_id = account_id(params)?;
-    let subject = string(required(params, "subject")?, "subject")?;
-    let body = string(required(params, "body")?, "body")?;
-    let to = string_array(required(params, "to")?, "to")?;
-    let cc = string_array(required(params, "cc")?, "cc")?;
-    let bcc = string_array(required(params, "bcc")?, "bcc")?;
+    let subject = string(params, "subject")?;
+    let body = string(params, "body")?;
+    let to = string_array(params, "to")?;
+    let cc = string_array(params, "cc")?;
+    let bcc = string_array(params, "bcc")?;
     let draft_id = params.get("draft_id").and_then(Value::as_i64);
+    let idempotency_key = params
+        .get("idempotency_key")
+        .and_then(Value::as_str)
+        .map(String::from);
 
     // Size / count caps (DoS guard): reject oversized payloads before
     // they reach the writer (F4).
@@ -1177,7 +1181,7 @@ fn send_draft_dispatch(ctx: &DispatchCtx, params: &Value) -> Result<Value, Bridg
         bcc,
     };
     let id = blocking(move || {
-        send_draft(&ctx.writer, &payload, draft_id)
+        send_draft(&ctx.writer, &payload, draft_id, idempotency_key)
             .map_err(|err| BridgeError::new(ErrorKind::Storage, format!("send_draft: {err}")))
     })?;
     Ok(json!({ "id": id }))
@@ -2960,6 +2964,418 @@ mod tests {
             let err = dispatch(&ctx, methods::GET_MAILBOXES, &json!({ "limit": 50 })).unwrap_err();
             assert_eq!(err.kind, ErrorKind::Validation);
             assert!(err.message.contains("account_id"));
+        }
+
+        /// C3: save_draft_dispatch saves and returns the outbox row id.
+        #[test]
+        fn save_draft_dispatch_saves_and_returns_id() {
+            let dir = tempfile::tempdir().unwrap();
+            let ctx = test_ctx(&dir);
+            let db_path = dir.path().join(DB_FILE_NAME);
+            let mut conn = mailslate_core::infra::db::open_rw(&db_path).unwrap();
+            conn.execute(
+                "INSERT INTO accounts (id, display_name, email, provider, imap_host, imap_port,
+                                       imap_security, smtp_host, smtp_port, smtp_security,
+                                       auth_type, created_at)
+                 VALUES (?1, 'Work', 'work@example.com', 'imap', 'imap.example.com', 993,
+                         'tls', 'smtp.example.com', 465, 'tls', 'password', 0)",
+                [1],
+            )
+            .unwrap();
+            drop(conn);
+
+            let Dispatched::Reply(value) = dispatch(
+                &ctx,
+                methods::SAVE_DRAFT,
+                &json!({
+                    "account_id": 1,
+                    "subject": "Hello",
+                    "body": "Body text",
+                    "to": ["alice@example.com"],
+                    "cc": [],
+                    "bcc": [],
+                }),
+            )
+            .unwrap() else {
+                panic!("save_draft must reply");
+            };
+            let id = value["id"].as_i64().expect("id");
+            assert!(id > 0);
+
+            // Verify the row exists and is a save_draft op.
+            let conn = mailslate_core::infra::db::open_readonly(&db_path).unwrap();
+            let kind: String = conn
+                .query_row("SELECT kind FROM outbox WHERE id = ?1", [id], |row| {
+                    row.get(0)
+                })
+                .expect("query kind");
+            assert_eq!(kind, "save_draft");
+        }
+
+        /// C3: save_draft_dispatch rejects non-existent account.
+        #[test]
+        fn save_draft_dispatch_rejects_unknown_account() {
+            let dir = tempfile::tempdir().unwrap();
+            let ctx = test_ctx(&dir);
+            let err = dispatch(
+                &ctx,
+                methods::SAVE_DRAFT,
+                &json!({
+                    "account_id": 999,
+                    "subject": "Hello",
+                    "body": "Body",
+                    "to": ["a@example.com"],
+                    "cc": [],
+                    "bcc": [],
+                }),
+            )
+            .unwrap_err();
+            assert_eq!(err.kind, ErrorKind::Validation);
+            assert!(err.message.contains("does not exist"));
+        }
+
+        /// C3: save_draft_dispatch rejects oversized subject.
+        #[test]
+        fn save_draft_dispatch_rejects_oversized_subject() {
+            let dir = tempfile::tempdir().unwrap();
+            let ctx = test_ctx(&dir);
+            let db_path = dir.path().join(DB_FILE_NAME);
+            let mut conn = mailslate_core::infra::db::open_rw(&db_path).unwrap();
+            conn.execute(
+                "INSERT INTO accounts (id, display_name, email, provider, imap_host, imap_port,
+                                       imap_security, smtp_host, smtp_port, smtp_security,
+                                       auth_type, created_at)
+                 VALUES (?1, 'Work', 'work@example.com', 'imap', 'imap.example.com', 993,
+                         'tls', 'smtp.example.com', 465, 'tls', 'password', 0)",
+                [1],
+            )
+            .unwrap();
+            drop(conn);
+
+            let big_subject = "x".repeat(1025);
+            let err = dispatch(
+                &ctx,
+                methods::SAVE_DRAFT,
+                &json!({
+                    "account_id": 1,
+                    "subject": big_subject,
+                    "body": "Body",
+                    "to": ["a@example.com"],
+                    "cc": [],
+                    "bcc": [],
+                }),
+            )
+            .unwrap_err();
+            assert_eq!(err.kind, ErrorKind::Validation);
+            assert!(err.message.contains("subject exceeds"));
+        }
+
+        /// C3: send_draft_dispatch queues a send op and returns the id.
+        #[test]
+        fn send_draft_dispatch_queues_and_returns_id() {
+            let dir = tempfile::tempdir().unwrap();
+            let ctx = test_ctx(&dir);
+            let db_path = dir.path().join(DB_FILE_NAME);
+            let mut conn = mailslate_core::infra::db::open_rw(&db_path).unwrap();
+            conn.execute(
+                "INSERT INTO accounts (id, display_name, email, provider, imap_host, imap_port,
+                                       imap_security, smtp_host, smtp_port, smtp_security,
+                                       auth_type, created_at)
+                 VALUES (?1, 'Work', 'work@example.com', 'imap', 'imap.example.com', 993,
+                         'tls', 'smtp.example.com', 465, 'tls', 'password', 0)",
+                [1],
+            )
+            .unwrap();
+            drop(conn);
+
+            let Dispatched::Reply(value) = dispatch(
+                &ctx,
+                methods::SEND_DRAFT,
+                &json!({
+                    "account_id": 1,
+                    "subject": "Send me",
+                    "body": "Body text",
+                    "to": ["alice@example.com"],
+                    "cc": [],
+                    "bcc": [],
+                }),
+            )
+            .unwrap() else {
+                panic!("send_draft must reply");
+            };
+            let id = value["id"].as_i64().expect("id");
+            assert!(id > 0);
+
+            // Verify the row exists and is a send op.
+            let conn = mailslate_core::infra::db::open_readonly(&db_path).unwrap();
+            let kind: String = conn
+                .query_row("SELECT kind FROM outbox WHERE id = ?1", [id], |row| {
+                    row.get(0)
+                })
+                .expect("query kind");
+            assert_eq!(kind, "send");
+        }
+
+        /// C3: send_draft_dispatch with draft_id sets target_message_id.
+        #[test]
+        fn send_draft_dispatch_with_draft_id() {
+            let dir = tempfile::tempdir().unwrap();
+            let ctx = test_ctx(&dir);
+            let db_path = dir.path().join(DB_FILE_NAME);
+            let mut conn = mailslate_core::infra::db::open_rw(&db_path).unwrap();
+            conn.execute(
+                "INSERT INTO accounts (id, display_name, email, provider, imap_host, imap_port,
+                                       imap_security, smtp_host, smtp_port, smtp_security,
+                                       auth_type, created_at)
+                 VALUES (?1, 'Work', 'work@example.com', 'imap', 'imap.example.com', 993,
+                         'tls', 'smtp.example.com', 465, 'tls', 'password', 0)",
+                [1],
+            )
+            .unwrap();
+
+            // Save a draft first to reference.
+            let draft_id: i64 = conn
+                .query_row(
+                    "INSERT INTO outbox (account_id, kind, payload_json, target_message_id,
+                                         target_thread_id, created_at)
+                     VALUES (1, 'save_draft', '{\"subject\":\"Draft\"}', NULL, NULL, unixepoch())
+                     RETURNING id",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+
+            let Dispatched::Reply(value) = dispatch(
+                &ctx,
+                methods::SEND_DRAFT,
+                &json!({
+                    "account_id": 1,
+                    "subject": "Send me",
+                    "body": "Body text",
+                    "to": ["a@example.com"],
+                    "cc": [],
+                    "bcc": [],
+                    "draft_id": draft_id,
+                }),
+            )
+            .unwrap() else {
+                panic!("send_draft must reply");
+            };
+            let id = value["id"].as_i64().expect("id");
+
+            let target: Option<i64> = conn
+                .query_row(
+                    "SELECT target_message_id FROM outbox WHERE id = ?1",
+                    [id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(target, Some(draft_id));
+        }
+
+        /// C3: send_draft_dispatch rejects foreign draft_id.
+        #[test]
+        fn send_draft_dispatch_rejects_foreign_draft_id() {
+            let dir = tempfile::tempdir().unwrap();
+            let ctx = test_ctx(&dir);
+            let db_path = dir.path().join(DB_FILE_NAME);
+            let mut conn = mailslate_core::infra::db::open_rw(&db_path).unwrap();
+            conn.execute(
+                "INSERT INTO accounts (id, display_name, email, provider, imap_host, imap_port,
+                                       imap_security, smtp_host, smtp_port, smtp_security,
+                                       auth_type, created_at)
+                 VALUES (?1, 'Work', 'work@example.com', 'imap', 'imap.example.com', 993,
+                         'tls', 'smtp.example.com', 465, 'tls', 'password', 0)",
+                [1],
+            )
+            .unwrap();
+
+            // Save a draft under account 1.
+            let draft_id: i64 = conn
+                .query_row(
+                    "INSERT INTO outbox (account_id, kind, payload_json, target_message_id,
+                                         target_thread_id, created_at)
+                     VALUES (1, 'save_draft', '{\"subject\":\"Draft\"}', NULL, NULL, unixepoch())
+                     RETURNING id",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            drop(conn);
+
+            // Try to send it under account 2 — need account 2 first.
+            let mut conn2 = mailslate_core::infra::db::open_rw(&db_path).unwrap();
+            conn2
+                .execute(
+                    "INSERT INTO accounts (id, display_name, email, provider, imap_host, imap_port,
+                                       imap_security, smtp_host, smtp_port, smtp_security,
+                                       auth_type, created_at)
+                 VALUES (?1, 'Two', 'two@example.com', 'imap', 'imap.example.com', 993,
+                         'tls', 'smtp.example.com', 465, 'tls', 'password', 0)",
+                    [2],
+                )
+                .unwrap();
+            drop(conn2);
+
+            let err = dispatch(
+                &ctx,
+                methods::SEND_DRAFT,
+                &json!({
+                    "account_id": 2,
+                    "subject": "Hijack",
+                    "body": "Body",
+                    "to": ["a@example.com"],
+                    "cc": [],
+                    "bcc": [],
+                    "draft_id": draft_id,
+                }),
+            )
+            .unwrap_err();
+            assert_eq!(err.kind, ErrorKind::Storage);
+        }
+
+        /// C3: list_drafts_dispatch returns drafts newest-first.
+        #[test]
+        fn list_drafts_dispatch_returns_drafts() {
+            let dir = tempfile::tempdir().unwrap();
+            let ctx = test_ctx(&dir);
+            let db_path = dir.path().join(DB_FILE_NAME);
+            let mut conn = mailslate_core::infra::db::open_rw(&db_path).unwrap();
+            conn.execute(
+                "INSERT INTO accounts (id, display_name, email, provider, imap_host, imap_port,
+                                       imap_security, smtp_host, smtp_port, smtp_security,
+                                       auth_type, created_at)
+                 VALUES (?1, 'Work', 'work@example.com', 'imap', 'imap.example.com', 993,
+                         'tls', 'smtp.example.com', 465, 'tls', 'password', 0)",
+                [1],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO outbox (account_id, kind, payload_json, target_message_id,
+                                     target_thread_id, created_at)
+                 VALUES (1, 'save_draft', '{\"subject\":\"First\"}', NULL, NULL, unixepoch() - 100)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO outbox (account_id, kind, payload_json, target_message_id,
+                                     target_thread_id, created_at)
+                 VALUES (1, 'save_draft', '{\"subject\":\"Second\"}', NULL, NULL, unixepoch())",
+                [],
+            )
+            .unwrap();
+            drop(conn);
+
+            let Dispatched::Reply(value) =
+                dispatch(&ctx, methods::LIST_DRAFTS, &json!({ "account_id": 1 })).unwrap()
+            else {
+                panic!("list_drafts must reply");
+            };
+            let drafts = value["drafts"].as_array().expect("drafts array");
+            assert_eq!(drafts.len(), 2);
+            assert_eq!(drafts[0]["subject"], json!("Second"));
+            assert_eq!(drafts[1]["subject"], json!("First"));
+            assert_eq!(value["total"], json!(2));
+        }
+
+        /// C3: load_draft_dispatch returns the draft or {} when absent.
+        #[test]
+        fn load_draft_dispatch_returns_draft_or_empty() {
+            let dir = tempfile::tempdir().unwrap();
+            let ctx = test_ctx(&dir);
+            let db_path = dir.path().join(DB_FILE_NAME);
+            let mut conn = mailslate_core::infra::db::open_rw(&db_path).unwrap();
+            conn.execute(
+                "INSERT INTO accounts (id, display_name, email, provider, imap_host, imap_port,
+                                       imap_security, smtp_host, smtp_port, smtp_security,
+                                       auth_type, created_at)
+                 VALUES (?1, 'Work', 'work@example.com', 'imap', 'imap.example.com', 993,
+                         'tls', 'smtp.example.com', 465, 'tls', 'password', 0)",
+                [1],
+            )
+            .unwrap();
+            let draft_id: i64 = conn
+                .query_row(
+                    "INSERT INTO outbox (account_id, kind, payload_json, target_message_id,
+                                         target_thread_id, created_at)
+                     VALUES (1, 'save_draft', '{\"subject\":\"Draft\",\"body\":\"Body\"}',
+                             NULL, NULL, unixepoch())
+                     RETURNING id",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            drop(conn);
+
+            // Existing draft → returns payload.
+            let Dispatched::Reply(value) = dispatch(
+                &ctx,
+                methods::LOAD_DRAFT,
+                &json!({ "account_id": 1, "id": draft_id }),
+            )
+            .unwrap() else {
+                panic!("load_draft must reply");
+            };
+            assert_eq!(value["subject"], json!("Draft"));
+            assert_eq!(value["body"], json!("Body"));
+
+            // Missing draft → returns {}.
+            let Dispatched::Reply(value) = dispatch(
+                &ctx,
+                methods::LOAD_DRAFT,
+                &json!({ "account_id": 1, "id": 999 }),
+            )
+            .unwrap() else {
+                panic!("load_draft must reply");
+            };
+            assert!(value.as_object().unwrap().is_empty());
+        }
+
+        /// C3: delete_draft_dispatch deletes and returns ok.
+        #[test]
+        fn delete_draft_dispatch_deletes_and_returns_ok() {
+            let dir = tempfile::tempdir().unwrap();
+            let ctx = test_ctx(&dir);
+            let db_path = dir.path().join(DB_FILE_NAME);
+            let mut conn = mailslate_core::infra::db::open_rw(&db_path).unwrap();
+            conn.execute(
+                "INSERT INTO accounts (id, display_name, email, provider, imap_host, imap_port,
+                                       imap_security, smtp_host, smtp_port, smtp_security,
+                                       auth_type, created_at)
+                 VALUES (?1, 'Work', 'work@example.com', 'imap', 'imap.example.com', 993,
+                         'tls', 'smtp.example.com', 465, 'tls', 'password', 0)",
+                [1],
+            )
+            .unwrap();
+            let draft_id: i64 = conn
+                .query_row(
+                    "INSERT INTO outbox (account_id, kind, payload_json, target_message_id,
+                                         target_thread_id, created_at)
+                     VALUES (1, 'save_draft', '{\"subject\":\"Delete me\"}', NULL, NULL,
+                             unixepoch())
+                     RETURNING id",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            drop(conn);
+
+            let Dispatched::Reply(value) = dispatch(
+                &ctx,
+                methods::DELETE_DRAFT,
+                &json!({ "account_id": 1, "id": draft_id }),
+            )
+            .unwrap() else {
+                panic!("delete_draft must reply");
+            };
+            assert_eq!(value["ok"], json!(true));
+
+            // Verify the row is gone.
+            let conn = mailslate_core::infra::db::open_readonly(&db_path).unwrap();
+            let count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM outbox", [], |row| row.get(0))
+                .expect("count");
+            assert_eq!(count, 0);
         }
     }
 }

@@ -194,6 +194,7 @@ abstract class RustLibApi extends BaseApi {
     required List<String> cc,
     required List<String> bcc,
     PlatformInt64? draftId,
+    String? idempotencyKey,
   });
 
   Future<PingInfo> crateApiSystemStartDaemon();
@@ -965,6 +966,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     required List<String> cc,
     required List<String> bcc,
     PlatformInt64? draftId,
+    String? idempotencyKey,
   }) {
     return handler.executeNormal(
       NormalTask(
@@ -977,6 +979,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           sse_encode_list_String(cc, serializer);
           sse_encode_list_String(bcc, serializer);
           sse_encode_opt_box_autoadd_i_64(draftId, serializer);
+          sse_encode_opt_String(idempotencyKey, serializer);
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
@@ -989,7 +992,16 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           decodeErrorData: sse_decode_daemon_error,
         ),
         constMeta: kCrateApiDraftsSendDraftConstMeta,
-        argValues: [accountId, subject, body, to, cc, bcc, draftId],
+        argValues: [
+          accountId,
+          subject,
+          body,
+          to,
+          cc,
+          bcc,
+          draftId,
+          idempotencyKey,
+        ],
         apiImpl: this,
       ),
     );
@@ -997,7 +1009,16 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
 
   TaskConstMeta get kCrateApiDraftsSendDraftConstMeta => const TaskConstMeta(
     debugName: "send_draft",
-    argNames: ["accountId", "subject", "body", "to", "cc", "bcc", "draftId"],
+    argNames: [
+      "accountId",
+      "subject",
+      "body",
+      "to",
+      "cc",
+      "bcc",
+      "draftId",
+      "idempotencyKey",
+    ],
   );
 
   @override
