@@ -94,6 +94,7 @@ class _ShellViewState extends State<_ShellView> {
   bool _searchActive = false;
   bool _composing = false;
   int? _draftId;
+  int? _composeAccountId;
 
   void _openSearch() {
     if (!_searchActive) {
@@ -107,13 +108,18 @@ class _ShellViewState extends State<_ShellView> {
     }
   }
 
-  void _openComposer({int? draftId}) {
+  void _openComposer({int? draftId, int? accountId}) {
     _draftId = draftId;
+    _composeAccountId = accountId;
     setState(() => _composing = true);
   }
 
   void _closeComposer() {
-    setState(() => _composing = false);
+    setState(() {
+      _composing = false;
+      _draftId = null;
+      _composeAccountId = null;
+    });
   }
 
   @override
@@ -184,6 +190,7 @@ class _ShellViewState extends State<_ShellView> {
                                     key: ValueKey(
                                       'compose-${_draftId ?? 'new'}',
                                     ),
+                                    accountId: _composeAccountId,
                                     onClose: _closeComposer,
                                     draftId: _draftId,
                                   )

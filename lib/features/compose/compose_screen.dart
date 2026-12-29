@@ -12,7 +12,10 @@ import 'package:mailslate/features/compose/compose_bloc.dart';
 /// Fields: account selector, To/Cc/Bcc recipients, subject, plaintext body.
 /// Autosaves every 3s of idle edits; send queues a `send` outbox op (ST4).
 class ComposeScreen extends StatefulWidget {
-  const ComposeScreen({super.key, this.draftId, this.onClose});
+  const ComposeScreen({super.key, this.accountId, this.draftId, this.onClose});
+
+  /// Account that owns the draft being resumed (required when draftId is set).
+  final int? accountId;
 
   /// Optional draft id to resume (reply/forward from ST5 lands here).
   final int? draftId;
@@ -39,7 +42,11 @@ class _ComposeScreenState extends State<ComposeScreen> {
   @override
   void initState() {
     super.initState();
-    _bloc = ComposeBloc(getIt<FfiClient>(), draftId: widget.draftId);
+    _bloc = ComposeBloc(
+      getIt<FfiClient>(),
+      accountId: widget.accountId,
+      draftId: widget.draftId,
+    );
     // The bloc constructor already adds ComposeLoadDraftRequested when
     // draftId != null; do not double-emit here (ST3 L15).
   }
