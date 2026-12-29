@@ -795,15 +795,23 @@ fn flush_batch(conn: &mut Connection, batch: &[WriteOp], on_error: &dyn Fn(Strin
                 };
 
                 // Only report success after the insert commits. A PK
-                // conflict (e.g. id already taken) must surface as
-                // failure, not a silent id report with a lost body.
+                // conflict (id already taken) surfaces as a row update
+                // via ON CONFLICT so re-saving an existing draft
+                // persists edits instead of silently returning -1.
                 let insert_ok = tx
                     .execute(
                         "INSERT INTO outbox(
                         id, account_id, kind, payload_json,
                         target_message_id, target_thread_id,
                         created_at
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, unixepoch())",
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, unixepoch())
+                     ON CONFLICT(id) DO UPDATE SET
+                         account_id = excluded.account_id,
+                         kind = excluded.kind,
+                         payload_json = excluded.payload_json,
+                         target_message_id = excluded.target_message_id,
+                         target_thread_id = excluded.target_thread_id,
+                         created_at = unixepoch()",
                         rusqlite::params![
                             assigned_id,
                             account_id,

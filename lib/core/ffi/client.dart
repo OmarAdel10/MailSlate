@@ -202,6 +202,29 @@ class FfiClient {
   Future<void> deleteDraft({required int accountId, required int id}) =>
       _guard(() => rust_drafts.deleteDraft(accountId: accountId, id: id));
 
+  /// Queues a composer draft for sending as an outbox `send` op (PRD F5.6).
+  /// Returns the outbox row id; ST4's outbox drainer picks it up and sends
+  /// via SMTP.
+  Future<int> sendDraft({
+    required int accountId,
+    required String subject,
+    required String body,
+    required List<String> to,
+    required List<String> cc,
+    required List<String> bcc,
+    int? draftId,
+  }) => _guard(
+    () => rust_drafts.sendDraft(
+      accountId: accountId,
+      subject: subject,
+      body: body,
+      to: to,
+      cc: cc,
+      bcc: bcc,
+      draftId: draftId,
+    ),
+  );
+
   Future<T> _guard<T>(Future<T> Function() call) async {
     try {
       return await call();

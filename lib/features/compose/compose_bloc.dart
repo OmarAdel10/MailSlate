@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:mailslate/core/ffi/client.dart';
@@ -26,11 +27,15 @@ class ComposeBloc extends Bloc<ComposeEvent, ComposeState> {
     on<ComposeAccountSelected>(_onAccountSelected);
 
     add(const ComposeLoadRequested());
-    if (draftId != null) {
-      add(ComposeLoadDraftRequested(draftId: draftId));
-    }
+    // Select the account BEFORE loading a draft so `_onLoadDraftRequested`
+    // reads `state.selectedAccountId` after `accountId` is applied (Fix #3:
+    // multi-account draft resume used the retargetable selectedAccountId
+    // before it was set, loading under the wrong account).
     if (accountId != null) {
       add(ComposeAccountSelected(accountId: accountId));
+    }
+    if (draftId != null) {
+      add(ComposeLoadDraftRequested(draftId: draftId));
     }
   }
 
@@ -63,12 +68,8 @@ class ComposeBloc extends Bloc<ComposeEvent, ComposeState> {
     } on AppFailure catch (failure) {
       if (emit.isDone) return;
       emit(state.copyWith(loadFailure: failure.message));
-    } catch (error, stackTrace) {
-      logError(
-        'compose_load_accounts_failed',
-        error: error,
-        stackTrace: stackTrace,
-      );
+    } catch (_) {
+      logError('compose_load_accounts_failed');
       if (emit.isDone) return;
       emit(state.copyWith(loadFailure: 'Could not load accounts'));
     }
@@ -110,12 +111,8 @@ class ComposeBloc extends Bloc<ComposeEvent, ComposeState> {
     } on AppFailure catch (failure) {
       if (emit.isDone) return;
       emit(state.copyWith(draftFailure: failure.message));
-    } catch (error, stackTrace) {
-      logError(
-        'compose_load_draft_failed',
-        error: error,
-        stackTrace: stackTrace,
-      );
+    } catch (_) {
+      logError('compose_load_draft_failed');
       if (emit.isDone) return;
       emit(state.copyWith(draftFailure: 'Could not load draft'));
     }
@@ -182,8 +179,8 @@ class ComposeBloc extends Bloc<ComposeEvent, ComposeState> {
     } on AppFailure catch (failure) {
       if (emit.isDone) return;
       emit(state.copyWith(saving: false, autosaveFailure: failure.message));
-    } catch (error) {
-      logError('compose_autosave_failed', error: error);
+    } catch (_) {
+      logError('compose_autosave_failed');
       if (emit.isDone) return;
       emit(state.copyWith(saving: false, autosaveFailure: 'Autosave failed'));
     }
@@ -206,9 +203,20 @@ class ComposeBloc extends Bloc<ComposeEvent, ComposeState> {
     }
     emit(state.copyWith(sending: true, sendFailure: null));
     try {
-      // Autosave the draft first; ST4's outbox drainer pushes the `send`
-      // op and sends via SMTP (PRD F5.6, deferred to ST4).
+      // Autosave the draft first so its outbox row exists, then queue
+      // the `send` op. ST4's outbox drainer picks up `send` ops and
+      // sends via SMTP (PRD F5.6).
       await _client.saveDraft(
+        accountId: accountId,
+        subject: state.subject,
+        body: state.body,
+        to: state.to,
+        cc: state.cc,
+        bcc: state.bcc,
+        draftId: state.pendingDraftId,
+      );
+      if (emit.isDone) return;
+      await _client.sendDraft(
         accountId: accountId,
         subject: state.subject,
         body: state.body,
@@ -222,8 +230,8 @@ class ComposeBloc extends Bloc<ComposeEvent, ComposeState> {
     } on AppFailure catch (failure) {
       if (emit.isDone) return;
       emit(state.copyWith(sending: false, sendFailure: failure.message));
-    } catch (error) {
-      logError('compose_send_failed', error: error);
+    } catch (_) {
+      logError('compose_send_failed');
       if (emit.isDone) return;
       emit(state.copyWith(sending: false, sendFailure: 'Send failed'));
     }
@@ -246,8 +254,8 @@ class ComposeBloc extends Bloc<ComposeEvent, ComposeState> {
         // discarded; keep the composer open (USER_FLOW §6).
         emit(state.copyWith(discardFailure: failure.message));
         return;
-      } catch (error) {
-        logError('compose_discard_failed', error: error);
+      } catch (_) {
+        logError('compose_discard_failed');
         if (emit.isDone) return;
         emit(state.copyWith(discardFailure: 'Discard failed'));
         return;
@@ -281,10 +289,13 @@ class ComposeBloc extends Bloc<ComposeEvent, ComposeState> {
     const subjectMax = 1024;
     const bodyMax = 1_048_576;
     const recipientsMax = 100;
-    if (state.subject.length > subjectMax) {
+    // Byte counts, not UTF-16 code units: the daemon measures bytes (Fix #5).
+    final subjectBytes = utf8.encode(state.subject).length;
+    final bodyBytes = utf8.encode(state.body).length;
+    if (subjectBytes > subjectMax) {
       return 'Subject exceeds $subjectMax bytes';
     }
-    if (state.body.length > bodyMax) {
+    if (bodyBytes > bodyMax) {
       return 'Message body exceeds ${bodyMax ~/ 1024} KiB';
     }
     for (final name in const ['to', 'cc', 'bcc']) {

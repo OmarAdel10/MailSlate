@@ -8,7 +8,7 @@ use mailslate_core::domain::accounts::{
     add_oauth_account, get_account_connections, get_accounts, remove_account, update_account,
 };
 use mailslate_core::domain::drafts::{
-    DraftPayload, delete_draft, list_drafts, load_draft, save_draft,
+    DraftPayload, delete_draft, list_drafts, load_draft, save_draft, send_draft,
 };
 use mailslate_core::domain::mailbox::list_mailboxes;
 use mailslate_core::domain::reader::{get_attachments, get_message, get_message_body, mark_read};
@@ -137,6 +137,7 @@ pub fn dispatch(
         methods::LIST_DRAFTS => list_drafts_dispatch(ctx, params).map(Dispatched::Reply),
         methods::LOAD_DRAFT => load_draft_dispatch(ctx, params).map(Dispatched::Reply),
         methods::DELETE_DRAFT => delete_draft_dispatch(ctx, params).map(Dispatched::Reply),
+        methods::SEND_DRAFT => send_draft_dispatch(ctx, params).map(Dispatched::Reply),
         other => Err(BridgeError::new(
             ErrorKind::NotFound,
             format!("unknown method: {other}"),
@@ -1118,6 +1119,68 @@ fn delete_draft_dispatch(ctx: &DispatchCtx, params: &Value) -> Result<Value, Bri
             .map_err(|err| BridgeError::new(ErrorKind::Storage, format!("delete_draft: {err}")))
     })?;
     Ok(json!({ "ok": true }))
+}
+
+/// Queues a composer draft for sending as an outbox `send` op (PRD F5.6).
+/// ST4's outbox drainer picks up `send` ops and sends via SMTP.
+fn send_draft_dispatch(ctx: &DispatchCtx, params: &Value) -> Result<Value, BridgeError> {
+    let account_id = account_id(params)?;
+    let subject = string(required(params, "subject")?, "subject")?;
+    let body = string(required(params, "body")?, "body")?;
+    let to = string_array(required(params, "to")?, "to")?;
+    let cc = string_array(required(params, "cc")?, "cc")?;
+    let bcc = string_array(required(params, "bcc")?, "bcc")?;
+    let draft_id = params.get("draft_id").and_then(Value::as_i64);
+
+    // Size / count caps (DoS guard): reject oversized payloads before
+    // they reach the writer (F4).
+    const SUBJECT_MAX: usize = 1024;
+    const BODY_MAX: usize = 1_048_576;
+    const RECIPIENTS_MAX: usize = 100;
+    if subject.len() > SUBJECT_MAX {
+        return Err(validation(format!("subject exceeds {SUBJECT_MAX} bytes")));
+    }
+    if body.len() > BODY_MAX {
+        return Err(validation(format!("body exceeds {BODY_MAX} bytes")));
+    }
+    for (name, list) in [("to", &to), ("cc", &cc), ("bcc", &bcc)] {
+        if list.len() > RECIPIENTS_MAX {
+            return Err(validation(format!(
+                "{name} exceeds {RECIPIENTS_MAX} recipients"
+            )));
+        }
+    }
+
+    // Verify the account row exists before enqueuing the write.
+    let account_exists: bool = blocking(|| {
+        let conn = ctx
+            .reader
+            .acquire()
+            .map_err(|err| BridgeError::new(ErrorKind::Internal, format!("read pool: {err}")))?;
+        conn.query_row(
+            "SELECT COUNT(*) > 0 FROM accounts WHERE id = ?1",
+            rusqlite::params![account_id],
+            |row| row.get(0),
+        )
+        .map_err(|err| BridgeError::new(ErrorKind::Storage, format!("account exists check: {err}")))
+    })?;
+    if !account_exists {
+        return Err(validation(format!("account {account_id} does not exist")));
+    }
+
+    let payload = DraftPayload {
+        account_id,
+        subject,
+        body,
+        to,
+        cc,
+        bcc,
+    };
+    let id = blocking(move || {
+        send_draft(&ctx.writer, &payload, draft_id)
+            .map_err(|err| BridgeError::new(ErrorKind::Storage, format!("send_draft: {err}")))
+    })?;
+    Ok(json!({ "id": id }))
 }
 
 /// Lists one account's mailboxes: parse account_id + optional cursor,

@@ -100,6 +100,47 @@ pub fn save_draft(
     Ok(id)
 }
 
+/// Pushes a composer draft as an outbox `send` op and returns the
+/// outbox row id. ST4's outbox drainer picks up `send` ops and sends
+/// via SMTP. When `draft_id` is `Some`, `target_message_id` references
+/// that draft row so the drainer can resume its content. Durable on
+/// return.
+pub fn send_draft(
+    writer: &WriterActor,
+    payload: &DraftPayload,
+    draft_id: Option<i64>,
+) -> Result<i64, DraftError> {
+    let (id_tx, id_rx) = mpsc::channel();
+    writer.enqueue(WriteOp::OutboxPush {
+        account_id: payload.account_id,
+        kind: "send".to_string(),
+        payload_json: serde_json::to_string(&json!({
+            "account_id": payload.account_id,
+            "subject": payload.subject,
+            "body": payload.body,
+            "to": payload.to,
+            "cc": payload.cc,
+            "bcc": payload.bcc,
+        }))
+        .map_err(|err| DraftError::Malformed(err.to_string()))?,
+        target_message_id: draft_id,
+        target_thread_id: None,
+        id: None,
+        id_tx: Some(id_tx),
+    })?;
+    writer.flush()?;
+    let id = id_rx
+        .recv()
+        .map_err(|_| DraftError::Writer(WriteError::Closed))?;
+    if id < 0 {
+        return Err(DraftError::Writer(WriteError::Failed(format!(
+            "send_draft rejected for account_id={} (writer failure)",
+            payload.account_id
+        ))));
+    }
+    Ok(id)
+}
+
 /// Lists drafts for `account_id`, newest first (by outbox id).
 pub fn list_drafts(
     conn: &rusqlite::Connection,

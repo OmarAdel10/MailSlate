@@ -57,6 +57,10 @@ class FakeRustLibApi extends RustLibApi {
   int? lastDeleteDraftAccountId;
   int? lastDeleteDraftId;
 
+  /// Captured send-draft arguments.
+  DraftPayload? lastSendDraft;
+  int? lastSendDraftAccountId;
+
   /// Whether abort-oauth-account was called.
   bool abortCalled = false;
 
@@ -403,6 +407,29 @@ class FakeRustLibApi extends RustLibApi {
     lastDeleteDraftAccountId = accountId;
     lastDeleteDraftId = id;
   }
+
+  @override
+  Future<PlatformInt64> crateApiDraftsSendDraft({
+    required PlatformInt64 accountId,
+    required String subject,
+    required String body,
+    required List<String> to,
+    required List<String> cc,
+    required List<String> bcc,
+    PlatformInt64? draftId,
+  }) async {
+    lastSendDraft = DraftPayload(
+      id: draftId ?? 43,
+      accountId: accountId,
+      subject: subject,
+      body: body,
+      to: List.from(to),
+      cc: List.from(cc),
+      bcc: List.from(bcc),
+    );
+    lastSendDraftAccountId = accountId;
+    return 43;
+  }
 }
 
 void main() {
@@ -736,12 +763,7 @@ void main() {
 
   test('listDrafts passes accountId through', () async {
     api.draftsList = const [
-      DraftSummary(
-        id: 1,
-        accountId: 1,
-        subject: 'First',
-        updatedAt: 1,
-      ),
+      DraftSummary(id: 1, accountId: 1, subject: 'First', updatedAt: 1),
     ];
 
     final drafts = await const FfiClient().listDrafts(accountId: 1);

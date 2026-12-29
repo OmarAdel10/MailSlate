@@ -97,6 +97,29 @@ pub async fn delete_draft(account_id: i64, id: i64) -> Result<(), DaemonError> {
     Ok(())
 }
 
+/// Queues a composer draft for sending as an outbox `send` op (PRD F5.6).
+/// Returns the outbox row id; ST4's outbox drainer picks it up and sends
+/// via SMTP. When `draft_id` is `Some`, the send is scoped to that draft.
+pub async fn send_draft(
+    account_id: i64,
+    subject: String,
+    body: String,
+    to: Vec<String>,
+    cc: Vec<String>,
+    bcc: Vec<String>,
+    draft_id: Option<i64>,
+) -> Result<i64, DaemonError> {
+    let mut client = connect().await?;
+    let reply = client
+        .send_draft(account_id, &subject, &body, &to, &cc, &bcc, draft_id)
+        .await
+        .map_err(DaemonError::from)?;
+    reply
+        .get("id")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| internal("send_draft reply carries no id"))
+}
+
 /// One draft payload, as the composer sends and receives it.
 #[derive(Debug, Clone)]
 pub struct DraftPayload {

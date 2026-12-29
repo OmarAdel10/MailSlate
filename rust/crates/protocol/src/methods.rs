@@ -99,3 +99,8 @@ pub const LOAD_DRAFT: &str = "load_draft";
 /// Deletes one draft by id (M4 F5.4); the daemon replies with
 /// `{ ok: true }`.
 pub const DELETE_DRAFT: &str = "delete_draft";
+
+/// Queues a composer draft for sending (M4 F5.6); the daemon replies
+/// with `{ id: n }` where `n` is the outbox row id. ST4's outbox
+/// drainer picks up `send` ops and sends via SMTP.
+pub const SEND_DRAFT: &str = "send_draft";

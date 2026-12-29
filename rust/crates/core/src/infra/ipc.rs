@@ -432,6 +432,35 @@ impl Client {
         .await
     }
 
+    /// Queues a composer draft for sending as an outbox `send` op;
+    /// replies with `{ id: n }` (M4 F5.6). ST4's outbox drainer picks
+    /// it up and sends via SMTP.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_draft(
+        &mut self,
+        account_id: i64,
+        subject: &str,
+        body: &str,
+        to: &[String],
+        cc: &[String],
+        bcc: &[String],
+        draft_id: Option<i64>,
+    ) -> Result<Value, BridgeError> {
+        self.request(
+            methods::SEND_DRAFT,
+            json!({
+                "account_id": account_id,
+                "subject": subject,
+                "body": body,
+                "to": to,
+                "cc": cc,
+                "bcc": bcc,
+                "draft_id": draft_id,
+            }),
+        )
+        .await
+    }
+
     /// Overrides the per-request timeout; tests use short values.
     #[cfg(test)]
     pub(crate) fn with_request_timeout(mut self, timeout: Duration) -> Self {

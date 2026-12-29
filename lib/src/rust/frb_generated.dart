@@ -75,7 +75,7 @@ class RustLib extends BaseEntrypoint<RustLibApi, RustLibApiImpl, RustLibWire> {
   String get codegenVersion => '2.13.0';
 
   @override
-  int get rustContentHash => 1378555929;
+  int get rustContentHash => -2114734205;
 
   static const kDefaultExternalLibraryLoaderConfig =
       ExternalLibraryLoaderConfig(
@@ -184,6 +184,16 @@ abstract class RustLibApi extends BaseApi {
   Future<SearchResult> crateApiSearchSearch({
     required PlatformInt64 accountId,
     required String query,
+  });
+
+  Future<PlatformInt64> crateApiDraftsSendDraft({
+    required PlatformInt64 accountId,
+    required String subject,
+    required String body,
+    required List<String> to,
+    required List<String> cc,
+    required List<String> bcc,
+    PlatformInt64? draftId,
   });
 
   Future<PingInfo> crateApiSystemStartDaemon();
@@ -947,6 +957,50 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   );
 
   @override
+  Future<PlatformInt64> crateApiDraftsSendDraft({
+    required PlatformInt64 accountId,
+    required String subject,
+    required String body,
+    required List<String> to,
+    required List<String> cc,
+    required List<String> bcc,
+    PlatformInt64? draftId,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_i_64(accountId, serializer);
+          sse_encode_String(subject, serializer);
+          sse_encode_String(body, serializer);
+          sse_encode_list_String(to, serializer);
+          sse_encode_list_String(cc, serializer);
+          sse_encode_list_String(bcc, serializer);
+          sse_encode_opt_box_autoadd_i_64(draftId, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 23,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_i_64,
+          decodeErrorData: sse_decode_daemon_error,
+        ),
+        constMeta: kCrateApiDraftsSendDraftConstMeta,
+        argValues: [accountId, subject, body, to, cc, bcc, draftId],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiDraftsSendDraftConstMeta => const TaskConstMeta(
+    debugName: "send_draft",
+    argNames: ["accountId", "subject", "body", "to", "cc", "bcc", "draftId"],
+  );
+
+  @override
   Future<PingInfo> crateApiSystemStartDaemon() {
     return handler.executeNormal(
       NormalTask(
@@ -955,7 +1009,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 23,
+            funcId: 24,
             port: port_,
           );
         },
@@ -983,7 +1037,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 24,
+            funcId: 25,
             port: port_,
           );
         },
@@ -1013,7 +1067,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 25,
+            funcId: 26,
             port: port_,
           );
         },
@@ -1045,7 +1099,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 26,
+            funcId: 27,
             port: port_,
           );
         },
@@ -1080,7 +1134,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 27,
+            funcId: 28,
             port: port_,
           );
         },

@@ -55,6 +55,27 @@ Future<void> deleteDraft({
   id: id,
 );
 
+/// Queues a composer draft for sending as an outbox `send` op (PRD F5.6).
+/// Returns the outbox row id; ST4's outbox drainer picks it up and sends
+/// via SMTP. When `draft_id` is `Some`, the send is scoped to that draft.
+Future<PlatformInt64> sendDraft({
+  required PlatformInt64 accountId,
+  required String subject,
+  required String body,
+  required List<String> to,
+  required List<String> cc,
+  required List<String> bcc,
+  PlatformInt64? draftId,
+}) => RustLib.instance.api.crateApiDraftsSendDraft(
+  accountId: accountId,
+  subject: subject,
+  body: body,
+  to: to,
+  cc: cc,
+  bcc: bcc,
+  draftId: draftId,
+);
+
 /// One draft payload, as the composer sends and receives it.
 class DraftPayload {
   final PlatformInt64 id;

@@ -60,6 +60,28 @@ class FakeFfiClient extends FfiClient {
   Future<void> deleteDraft({required int accountId, required int id}) async {
     if (deleteError != null) throw deleteError!;
   }
+
+  @override
+  Future<int> sendDraft({
+    required int accountId,
+    required String subject,
+    required List<String> to,
+    required List<String> cc,
+    required List<String> bcc,
+    required String body,
+    int? draftId,
+  }) async {
+    savedDraft = DraftPayload(
+      id: draftId ?? savedDraft?.id ?? 2,
+      accountId: accountId,
+      subject: subject,
+      body: body,
+      to: List.from(to),
+      cc: List.from(cc),
+      bcc: List.from(bcc),
+    );
+    return savedDraft!.id;
+  }
 }
 
 void main() {

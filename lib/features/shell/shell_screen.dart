@@ -93,6 +93,7 @@ class _ShellViewState extends State<_ShellView> {
   MailView _selectedView = MailView.inbox;
   bool _searchActive = false;
   bool _composing = false;
+  int? _draftId;
 
   void _openSearch() {
     if (!_searchActive) {
@@ -107,6 +108,7 @@ class _ShellViewState extends State<_ShellView> {
   }
 
   void _openComposer({int? draftId}) {
+    _draftId = draftId;
     setState(() => _composing = true);
   }
 
@@ -181,6 +183,7 @@ class _ShellViewState extends State<_ShellView> {
                                 ? ComposeScreen(
                                     key: const Key('shell-compose-screen'),
                                     onClose: _closeComposer,
+                                    draftId: _draftId,
                                   )
                                 : _ReaderPane(key: Key('shell-reader')),
                           ),
