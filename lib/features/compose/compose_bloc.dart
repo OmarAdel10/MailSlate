@@ -206,7 +206,8 @@ class ComposeBloc extends Bloc<ComposeEvent, ComposeState> {
       // Exponential backoff with max retries (C3).
       _autosaveRetryCount++;
       if (_autosaveRetryCount <= _maxAutosaveRetries) {
-        final delay = _baseAutosaveDelay * (2 << (_autosaveRetryCount - 1));
+        // 3s * 2^(n-1) = 3s, 6s, 12s for n=1,2,3.
+        final delay = _baseAutosaveDelay * (1 << _autosaveRetryCount);
         emit(state.copyWith(saving: false, autosaveFailure: failure.message));
         _autosaveTimer?.cancel();
         _autosaveTimer = Timer(delay, () {
@@ -220,7 +221,8 @@ class ComposeBloc extends Bloc<ComposeEvent, ComposeState> {
       if (emit.isDone) return;
       _autosaveRetryCount++;
       if (_autosaveRetryCount <= _maxAutosaveRetries) {
-        final delay = _baseAutosaveDelay * (2 << (_autosaveRetryCount - 1));
+        // 3s * 2^(n-1) = 3s, 6s, 12s for n=1,2,3.
+        final delay = _baseAutosaveDelay * (1 << _autosaveRetryCount);
         emit(state.copyWith(saving: false, autosaveFailure: 'Autosave failed'));
         _autosaveTimer?.cancel();
         _autosaveTimer = Timer(delay, () {
@@ -251,6 +253,7 @@ class ComposeBloc extends Bloc<ComposeEvent, ComposeState> {
     _autosaveTimer?.cancel();
     // Generate idempotency nonce ONCE per logical send; reuse on retry
     // until sendQueued == true (PRD F9.5 no-duplicate-sends).
+    // Use 30 random bits (max for Random.secure().nextInt) plus timestamp.
     _sendNonce ??=
         '${DateTime.now().millisecondsSinceEpoch}-${_random.nextInt(1 << 30)}';
     emit(state.copyWith(sending: true, sendFailure: null));

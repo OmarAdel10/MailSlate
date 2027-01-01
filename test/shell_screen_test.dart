@@ -41,23 +41,7 @@ AccountSummary _account(
   );
 }
 
-const _workAccount = AccountSummary(
-  id: 1,
-  displayName: 'Work',
-  email: 'work@example.com',
-  provider: 'imap',
-  authType: 'password',
-  syncWindowDays: 30,
-);
-
-const _personalAccount = AccountSummary(
-  id: 2,
-  displayName: 'Personal',
-  email: 'personal@example.com',
-  provider: 'imap',
-  authType: 'password',
-  syncWindowDays: 30,
-);
+// Test accounts used via inline helpers (_account() below).
 
 void main() {
   setUp(getIt.reset);

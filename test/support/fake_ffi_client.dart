@@ -58,9 +58,9 @@ class FakeFfiClient extends FfiClient {
   final Exception? deleteDraftError;
 
   DraftPayload? _loadedDraft;
-  bool _shouldFailDraft = false;
-  int _saveDraftResult = 1;
-  int _sendDraftResult = 2;
+  final bool _shouldFailDraft = false;
+  final int _saveDraftResult = 1;
+  final int _sendDraftResult = 2;
   Exception? _deleteDraftError;
 
   @override

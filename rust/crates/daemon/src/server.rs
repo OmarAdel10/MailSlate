@@ -12,7 +12,7 @@ use mailslate_protocol::FrameError;
 use mailslate_protocol::async_io::{read_json_frame_async, write_json_frame_async};
 use mailslate_protocol::message::{Request, Response};
 
-use crate::dispatch::{self, DispatchCtx, Dispatched, DraftRateLimiter};
+use crate::dispatch::{self, DispatchCtx, Dispatched};
 use crate::logging::LoggingError;
 use mailslate_core::domain::events::EventBus;
 
@@ -454,6 +454,7 @@ fn check_peer_uid(_stream: &tokio::net::UnixStream) -> Result<(), ConnError> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::dispatch::DraftRateLimiter;
 
     /// A dispatch context over a throwaway database for connection tests.
     fn test_ctx() -> Arc<DispatchCtx> {
