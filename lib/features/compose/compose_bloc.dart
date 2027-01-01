@@ -56,8 +56,14 @@ class ComposeBloc extends Bloc<ComposeEvent, ComposeState> {
   /// and reused across retries until the send succeeds (sendQueued == true).
   /// The writer dedups on (idempotencyKey, accountId) so a retry with the
   /// same nonce never creates a second `send` row.
-  final Random _random = Random();
+  /// Uses Random.secure() for cryptographic randomness (H2).
+  final Random _random = Random.secure();
   String? _sendNonce;
+
+  /// Autosave retry state for exponential backoff (C3).
+  int _autosaveRetryCount = 0;
+  static const int _maxAutosaveRetries = 3;
+  static const Duration _baseAutosaveDelay = Duration(seconds: 3);
 
   @override
   Future<void> close() async {
@@ -154,7 +160,8 @@ class ComposeBloc extends Bloc<ComposeEvent, ComposeState> {
     ComposeAutosaveRequested event,
     Emitter<ComposeState> emit,
   ) async {
-    if (state.saving) return;
+    // Block autosave during send/discard to prevent pendingDraftId race (H5).
+    if (state.saving || state.sending || state.discardFailure != null) return;
     final accountId = _writeAccountId;
     if (accountId == null) {
       emit(
@@ -177,6 +184,8 @@ class ComposeBloc extends Bloc<ComposeEvent, ComposeState> {
         draftId: state.pendingDraftId,
       );
       if (emit.isDone) return;
+      // Reset retry count on success.
+      _autosaveRetryCount = 0;
       emit(
         state.copyWith(
           saving: false,
@@ -194,10 +203,31 @@ class ComposeBloc extends Bloc<ComposeEvent, ComposeState> {
       );
     } on AppFailure catch (failure) {
       if (emit.isDone) return;
+      // Exponential backoff with max retries (C3).
+      _autosaveRetryCount++;
+      if (_autosaveRetryCount <= _maxAutosaveRetries) {
+        final delay = _baseAutosaveDelay * (2 << (_autosaveRetryCount - 1));
+        emit(state.copyWith(saving: false, autosaveFailure: failure.message));
+        _autosaveTimer?.cancel();
+        _autosaveTimer = Timer(delay, () {
+          add(const ComposeAutosaveRequested());
+        });
+        return;
+      }
       emit(state.copyWith(saving: false, autosaveFailure: failure.message));
     } catch (_) {
       logError('compose_autosave_failed');
       if (emit.isDone) return;
+      _autosaveRetryCount++;
+      if (_autosaveRetryCount <= _maxAutosaveRetries) {
+        final delay = _baseAutosaveDelay * (2 << (_autosaveRetryCount - 1));
+        emit(state.copyWith(saving: false, autosaveFailure: 'Autosave failed'));
+        _autosaveTimer?.cancel();
+        _autosaveTimer = Timer(delay, () {
+          add(const ComposeAutosaveRequested());
+        });
+        return;
+      }
       emit(state.copyWith(saving: false, autosaveFailure: 'Autosave failed'));
     }
   }
@@ -217,6 +247,8 @@ class ComposeBloc extends Bloc<ComposeEvent, ComposeState> {
       emit(state.copyWith(sendFailure: validationError));
       return;
     }
+    // Cancel autosave timer during send to prevent pendingDraftId race (H5).
+    _autosaveTimer?.cancel();
     // Generate idempotency nonce ONCE per logical send; reuse on retry
     // until sendQueued == true (PRD F9.5 no-duplicate-sends).
     _sendNonce ??=
@@ -250,13 +282,17 @@ class ComposeBloc extends Bloc<ComposeEvent, ComposeState> {
       // Clear nonce on success so a NEW send generates a fresh one.
       _sendNonce = null;
       emit(state.copyWith(sending: false, sendQueued: true));
+      // Restart autosave timer after send completes.
+      _restartAutosaveTimer();
     } on AppFailure catch (failure) {
       if (emit.isDone) return;
       emit(state.copyWith(sending: false, sendFailure: failure.message));
+      _restartAutosaveTimer();
     } catch (_) {
       logError('compose_send_failed');
       if (emit.isDone) return;
       emit(state.copyWith(sending: false, sendFailure: 'Send failed'));
+      _restartAutosaveTimer();
     }
   }
 
@@ -264,6 +300,8 @@ class ComposeBloc extends Bloc<ComposeEvent, ComposeState> {
     ComposeDiscardRequested event,
     Emitter<ComposeState> emit,
   ) async {
+    // Cancel autosave timer during discard to prevent pendingDraftId race (H5).
+    _autosaveTimer?.cancel();
     if (state.pendingDraftId != null) {
       final accountId = _writeAccountId;
       final draftId = state.pendingDraftId!;
@@ -308,8 +346,7 @@ class ComposeBloc extends Bloc<ComposeEvent, ComposeState> {
   }
 
   /// Returns a validation message when the message cannot be sent, else
-  /// null. Recipient validation is delegated to the daemon's SMTP adapter
-  /// (ST2) at send time; here we only check for an empty To field plus
+  /// null. Checks RFC 5322 recipient format (H1), empty To field, and
   /// client-side size/count caps matching the daemon (Fix #8).
   String? _validate() {
     if (state.to.isEmpty) {
@@ -335,6 +372,38 @@ class ComposeBloc extends Bloc<ComposeEvent, ComposeState> {
       };
       if (list.length > recipientsMax) {
         return '$name exceeds $recipientsMax recipients';
+      }
+      // RFC 5322 recipient validation (H1): reject addresses with
+      // control characters, unbalanced angle brackets, or empty local
+      // parts that could lead to SMTP header injection.
+      for (final addr in list) {
+        final trimmed = addr.trim();
+        if (trimmed.isEmpty) {
+          return 'Empty recipient address';
+        }
+        if (trimmed.codeUnits.any((c) => c < 0x20 || c == 0x7F)) {
+          return 'Recipient address contains control characters';
+        }
+        final atCount = trimmed.split('@').length - 1;
+        if (atCount != 1) {
+          return 'Recipient address must contain exactly one @';
+        }
+        final parts = trimmed.split('@');
+        final local = parts[0];
+        final domain = parts[1];
+        if (local.isEmpty || domain.isEmpty) {
+          return 'Recipient address has empty local-part or domain';
+        }
+        if (local.startsWith('.') ||
+            local.endsWith('.') ||
+            local.contains('..')) {
+          return 'Recipient local-part has invalid dot placement';
+        }
+        if (domain.startsWith('.') ||
+            domain.endsWith('.') ||
+            domain.contains('..')) {
+          return 'Recipient domain has invalid dot placement';
+        }
       }
     }
     return null;

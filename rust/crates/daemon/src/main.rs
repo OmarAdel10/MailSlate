@@ -127,6 +127,7 @@ fn run() -> Result<(), ServerError> {
         token_poster: std::sync::Arc::new(mailslate_core::infra::oauth::grant::HttpTokenEndpoint),
         oauth_deadline: std::time::Duration::from_secs(300),
         sync: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        draft_rate_limiter: std::sync::Arc::new(crate::dispatch::DraftRateLimiter::new()),
     });
 
     let runtime = tokio::runtime::Builder::new_multi_thread()

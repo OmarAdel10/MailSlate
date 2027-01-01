@@ -12,7 +12,7 @@ use mailslate_protocol::FrameError;
 use mailslate_protocol::async_io::{read_json_frame_async, write_json_frame_async};
 use mailslate_protocol::message::{Request, Response};
 
-use crate::dispatch::{self, DispatchCtx, Dispatched};
+use crate::dispatch::{self, DispatchCtx, Dispatched, DraftRateLimiter};
 use crate::logging::LoggingError;
 use mailslate_core::domain::events::EventBus;
 
@@ -476,6 +476,7 @@ mod tests {
             token_poster: Arc::new(mailslate_core::infra::oauth::grant::HttpTokenEndpoint),
             oauth_deadline: std::time::Duration::from_secs(5),
             sync: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            draft_rate_limiter: Arc::new(DraftRateLimiter::new()),
         })
     }
     use mailslate_protocol::message::Event;

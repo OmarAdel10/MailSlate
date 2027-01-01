@@ -34,6 +34,8 @@ pub enum ErrorKind {
     ProtocolMismatch,
     /// Anything not covered by the other kinds.
     Internal,
+    /// Rate limit exceeded for the operation (per-account, per-method).
+    RateLimited,
 }
 
 impl ErrorKind {
@@ -50,12 +52,16 @@ impl ErrorKind {
             Self::DaemonUnavailable => "daemon_unavailable",
             Self::ProtocolMismatch => "protocol_mismatch",
             Self::Internal => "internal",
+            Self::RateLimited => "rate_limited",
         }
     }
 
     /// Whether retrying the same operation can plausibly succeed as-is.
     pub const fn default_retryable(self) -> bool {
-        matches!(self, Self::Network | Self::DaemonUnavailable)
+        matches!(
+            self,
+            Self::Network | Self::DaemonUnavailable | Self::RateLimited
+        )
     }
 }
 

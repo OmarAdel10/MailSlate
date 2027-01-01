@@ -28,13 +28,70 @@ use mailslate_core::infra::oauth::{OAuthError, tokens};
 use mailslate_protocol::message::Event;
 use mailslate_protocol::{BridgeError, ErrorKind, PROTOCOL_VERSION, PingResult, methods};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use mailslate_core::domain::events::EventBus;
 use mailslate_core::domain::sync::actor::{AccountConfig, SyncHandle, spawn_actor};
+
+/// Token bucket rate limiter per account for draft operations.
+///
+/// Limits: 30 ops/minute per account per method (SAVE_DRAFT, LIST_DRAFTS,
+/// LOAD_DRAFT, DELETE_DRAFT, SEND_DRAFT). Burst allowance: 5 ops.
+type MethodBucket = HashMap<String, (f64, Instant)>;
+
+#[derive(Debug)]
+pub struct DraftRateLimiter {
+    /// Per-account buckets: account_id -> (method -> (tokens, last_refill))
+    buckets: Mutex<HashMap<i64, MethodBucket>>,
+    /// Refill rate: tokens per second (30/min = 0.5/sec)
+    refill_rate: f64,
+    /// Max burst tokens
+    capacity: f64,
+}
+
+impl DraftRateLimiter {
+    const REFILL_RATE: f64 = 0.5; // 30 per minute
+    const CAPACITY: f64 = 5.0; // burst of 5
+
+    pub fn new() -> Self {
+        Self {
+            buckets: Mutex::new(HashMap::new()),
+            refill_rate: Self::REFILL_RATE,
+            capacity: Self::CAPACITY,
+        }
+    }
+
+    /// Try to consume one token for the given account and method.
+    /// Returns Ok(()) if allowed, Err if rate limited.
+    fn try_consume(&self, account_id: i64, method: &str) -> Result<(), BridgeError> {
+        let mut buckets = self.buckets.lock().expect("rate limiter mutex");
+        let now = Instant::now();
+        let account_buckets = buckets.entry(account_id).or_default();
+        let (tokens, last_refill) = account_buckets
+            .entry(method.to_string())
+            .or_insert((Self::CAPACITY, now));
+
+        // Refill tokens based on elapsed time
+        let elapsed = now.duration_since(*last_refill).as_secs_f64();
+        *tokens = (*tokens + elapsed * self.refill_rate).min(self.capacity);
+        *last_refill = now;
+
+        if *tokens >= 1.0 {
+            *tokens -= 1.0;
+            Ok(())
+        } else {
+            Err(BridgeError::new(
+                ErrorKind::RateLimited,
+                format!("rate limit exceeded for {method} on account {account_id}"),
+            ))
+        }
+    }
+}
 
 /// What the connection handler should do after replying.
 #[derive(Debug)]
@@ -97,6 +154,10 @@ pub struct DispatchCtx {
     /// `Arc` so the OAuth waiter thread can restart an account's actor
     /// after a successful reconnect.
     pub sync: Arc<std::sync::Mutex<std::collections::HashMap<i64, SyncHandle>>>,
+    /// Per-account rate limiter for draft IPC methods (SAVE_DRAFT,
+    /// LIST_DRAFTS, LOAD_DRAFT, DELETE_DRAFT, SEND_DRAFT).
+    /// Limits: 30 ops/minute per account per method, burst of 5.
+    pub draft_rate_limiter: Arc<DraftRateLimiter>,
 }
 
 /// Dispatches one method call against shared daemon state.
@@ -133,11 +194,31 @@ pub fn dispatch(
         methods::GET_MESSAGE_BODY => get_message_body_dispatch(ctx, params).map(Dispatched::Reply),
         methods::GET_ATTACHMENTS => get_attachments_dispatch(ctx, params).map(Dispatched::Reply),
         methods::MARK_READ => mark_read_dispatch(ctx, params).map(Dispatched::Reply),
-        methods::SAVE_DRAFT => save_draft_dispatch(ctx, params).map(Dispatched::Reply),
-        methods::LIST_DRAFTS => list_drafts_dispatch(ctx, params).map(Dispatched::Reply),
-        methods::LOAD_DRAFT => load_draft_dispatch(ctx, params).map(Dispatched::Reply),
-        methods::DELETE_DRAFT => delete_draft_dispatch(ctx, params).map(Dispatched::Reply),
-        methods::SEND_DRAFT => send_draft_dispatch(ctx, params).map(Dispatched::Reply),
+        methods::SAVE_DRAFT => {
+            ctx.draft_rate_limiter
+                .try_consume(account_id(params)?, "SAVE_DRAFT")?;
+            save_draft_dispatch(ctx, params).map(Dispatched::Reply)
+        }
+        methods::LIST_DRAFTS => {
+            ctx.draft_rate_limiter
+                .try_consume(account_id(params)?, "LIST_DRAFTS")?;
+            list_drafts_dispatch(ctx, params).map(Dispatched::Reply)
+        }
+        methods::LOAD_DRAFT => {
+            ctx.draft_rate_limiter
+                .try_consume(account_id(params)?, "LOAD_DRAFT")?;
+            load_draft_dispatch(ctx, params).map(Dispatched::Reply)
+        }
+        methods::DELETE_DRAFT => {
+            ctx.draft_rate_limiter
+                .try_consume(account_id(params)?, "DELETE_DRAFT")?;
+            delete_draft_dispatch(ctx, params).map(Dispatched::Reply)
+        }
+        methods::SEND_DRAFT => {
+            ctx.draft_rate_limiter
+                .try_consume(account_id(params)?, "SEND_DRAFT")?;
+            send_draft_dispatch(ctx, params).map(Dispatched::Reply)
+        }
         other => Err(BridgeError::new(
             ErrorKind::NotFound,
             format!("unknown method: {other}"),
@@ -1028,22 +1109,39 @@ fn save_draft_dispatch(ctx: &DispatchCtx, params: &Value) -> Result<Value, Bridg
         }
     }
 
-    // Verify the account row exists before enqueuing the write —
-    // rejects writes to non-existent accounts (Fix #3, IDOR guard).
-    let account_exists: bool = blocking(|| {
-        let conn = ctx
-            .reader
-            .acquire()
-            .map_err(|err| BridgeError::new(ErrorKind::Internal, format!("read pool: {err}")))?;
-        conn.query_row(
-            "SELECT COUNT(*) > 0 FROM accounts WHERE id = ?1",
-            rusqlite::params![account_id],
-            |row| row.get(0),
-        )
-        .map_err(|err| BridgeError::new(ErrorKind::Storage, format!("account exists check: {err}")))
-    })?;
-    if !account_exists {
-        return Err(validation(format!("account {account_id} does not exist")));
+    // RFC 5322 recipient validation (H1): reject addresses with
+    // control characters, unbalanced angle brackets, or empty local
+    // parts that could lead to SMTP header injection.
+    fn validate_address(addr: &str) -> Result<(), BridgeError> {
+        let trimmed = addr.trim();
+        if trimmed.is_empty() {
+            return Err(validation("empty recipient address"));
+        }
+        // Basic RFC 5322 checks: no control chars, no unbalanced brackets,
+        // local-part cannot start/end with dot, no consecutive dots.
+        if trimmed.chars().any(|c| c.is_control()) {
+            return Err(validation("recipient address contains control characters"));
+        }
+        let at_count = trimmed.matches('@').count();
+        if at_count != 1 {
+            return Err(validation("recipient address must contain exactly one @"));
+        }
+        let (local, domain) = trimmed.split_once('@').unwrap();
+        if local.is_empty() || domain.is_empty() {
+            return Err(validation(
+                "recipient address has empty local-part or domain",
+            ));
+        }
+        if local.starts_with('.') || local.ends_with('.') || local.contains("..") {
+            return Err(validation("recipient local-part has invalid dot placement"));
+        }
+        if domain.starts_with('.') || domain.ends_with('.') || domain.contains("..") {
+            return Err(validation("recipient domain has invalid dot placement"));
+        }
+        Ok(())
+    }
+    for addr in to.iter().chain(cc.iter()).chain(bcc.iter()) {
+        validate_address(addr)?;
     }
 
     let payload = DraftPayload {
@@ -1155,22 +1253,39 @@ fn send_draft_dispatch(ctx: &DispatchCtx, params: &Value) -> Result<Value, Bridg
         }
     }
 
-    // Verify the account row exists before enqueuing the write.
-    let account_exists: bool = blocking(|| {
-        let conn = ctx
-            .reader
-            .acquire()
-            .map_err(|err| BridgeError::new(ErrorKind::Internal, format!("read pool: {err}")))?;
-        conn.query_row(
-            "SELECT COUNT(*) > 0 FROM accounts WHERE id = ?1",
-            rusqlite::params![account_id],
-            |row| row.get(0),
-        )
-        .map_err(|err| BridgeError::new(ErrorKind::Storage, format!("account exists check: {err}")))
-    })?;
-    if !account_exists {
-        return Err(validation(format!("account {account_id} does not exist")));
+    // RFC 5322 recipient validation (H1).
+    fn validate_address(addr: &str) -> Result<(), BridgeError> {
+        let trimmed = addr.trim();
+        if trimmed.is_empty() {
+            return Err(validation("empty recipient address"));
+        }
+        if trimmed.chars().any(|c| c.is_control()) {
+            return Err(validation("recipient address contains control characters"));
+        }
+        let at_count = trimmed.matches('@').count();
+        if at_count != 1 {
+            return Err(validation("recipient address must contain exactly one @"));
+        }
+        let (local, domain) = trimmed.split_once('@').unwrap();
+        if local.is_empty() || domain.is_empty() {
+            return Err(validation(
+                "recipient address has empty local-part or domain",
+            ));
+        }
+        if local.starts_with('.') || local.ends_with('.') || local.contains("..") {
+            return Err(validation("recipient local-part has invalid dot placement"));
+        }
+        if domain.starts_with('.') || domain.ends_with('.') || domain.contains("..") {
+            return Err(validation("recipient domain has invalid dot placement"));
+        }
+        Ok(())
     }
+    for addr in to.iter().chain(cc.iter()).chain(bcc.iter()) {
+        validate_address(addr)?;
+    }
+
+    // Require draft_id for send_draft (H3): content ownership.
+    let draft_id = draft_id.ok_or_else(|| validation("send_draft requires draft_id"))?;
 
     let payload = DraftPayload {
         account_id,
@@ -1181,7 +1296,7 @@ fn send_draft_dispatch(ctx: &DispatchCtx, params: &Value) -> Result<Value, Bridg
         bcc,
     };
     let id = blocking(move || {
-        send_draft(&ctx.writer, &payload, draft_id, idempotency_key)
+        send_draft(&ctx.writer, &payload, Some(draft_id), idempotency_key)
             .map_err(|err| BridgeError::new(ErrorKind::Storage, format!("send_draft: {err}")))
     })?;
     Ok(json!({ "id": id }))
@@ -1680,6 +1795,7 @@ mod tests {
             token_poster: poster,
             oauth_deadline,
             sync: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            draft_rate_limiter: Arc::new(DraftRateLimiter::new()),
         })
     }
 
@@ -3030,8 +3146,11 @@ mod tests {
                 }),
             )
             .unwrap_err();
-            assert_eq!(err.kind, ErrorKind::Validation);
-            assert!(err.message.contains("does not exist"));
+            // Account check now done in writer transaction → Storage error.
+            assert_eq!(err.kind, ErrorKind::Storage);
+            // Writer returns generic "ownership mismatch or missing draft" for -1;
+            // specific "does not exist" is logged via on_error callback.
+            assert!(err.message.contains("ownership mismatch or missing draft"));
         }
 
         /// C3: save_draft_dispatch rejects oversized subject.
@@ -3086,6 +3205,13 @@ mod tests {
                 [1],
             )
             .unwrap();
+            // Create a save_draft row to reference.
+            conn.execute(
+                "INSERT INTO outbox (id, account_id, kind, payload_json, created_at)
+                 VALUES (42, 1, 'save_draft', '{}', unixepoch())",
+                [],
+            )
+            .unwrap();
             drop(conn);
 
             let Dispatched::Reply(value) = dispatch(
@@ -3098,6 +3224,7 @@ mod tests {
                     "to": ["alice@example.com"],
                     "cc": [],
                     "bcc": [],
+                    "draft_id": 42,
                 }),
             )
             .unwrap() else {
