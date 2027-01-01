@@ -51,9 +51,11 @@ class ComposeBloc extends Bloc<ComposeEvent, ComposeState> {
 
   Timer? _autosaveTimer;
 
-  /// Client-generated idempotency nonce for the current send (PRD F9.5
-  /// no-duplicate-sends). Generated once per send attempt; the writer
-  /// dedups on it so a retry never creates a second `send` row.
+  /// Client-generated idempotency nonce for the current logical send
+  /// (PRD F9.5 no-duplicate-sends). Generated once at first send attempt
+  /// and reused across retries until the send succeeds (sendQueued == true).
+  /// The writer dedups on (idempotencyKey, accountId) so a retry with the
+  /// same nonce never creates a second `send` row.
   final Random _random = Random();
   String? _sendNonce;
 
@@ -215,6 +217,10 @@ class ComposeBloc extends Bloc<ComposeEvent, ComposeState> {
       emit(state.copyWith(sendFailure: validationError));
       return;
     }
+    // Generate idempotency nonce ONCE per logical send; reuse on retry
+    // until sendQueued == true (PRD F9.5 no-duplicate-sends).
+    _sendNonce ??=
+        '${DateTime.now().millisecondsSinceEpoch}-${_random.nextInt(1 << 30)}';
     emit(state.copyWith(sending: true, sendFailure: null));
     try {
       // Autosave the draft first so its outbox row exists, then queue
@@ -230,10 +236,6 @@ class ComposeBloc extends Bloc<ComposeEvent, ComposeState> {
         draftId: state.pendingDraftId,
       );
       if (emit.isDone) return;
-      // Idempotency nonce: generated once per send attempt, deduped by
-      // the writer so a retry never creates a second `send` row (PRD F9.5).
-      _sendNonce =
-          '${DateTime.now().millisecondsSinceEpoch}-${_random.nextInt(1 << 30)}';
       await _client.sendDraft(
         accountId: accountId,
         subject: state.subject,
@@ -245,6 +247,8 @@ class ComposeBloc extends Bloc<ComposeEvent, ComposeState> {
         idempotencyKey: _sendNonce,
       );
       if (emit.isDone) return;
+      // Clear nonce on success so a NEW send generates a fresh one.
+      _sendNonce = null;
       emit(state.copyWith(sending: false, sendQueued: true));
     } on AppFailure catch (failure) {
       if (emit.isDone) return;
@@ -263,10 +267,16 @@ class ComposeBloc extends Bloc<ComposeEvent, ComposeState> {
     if (state.pendingDraftId != null) {
       final accountId = _writeAccountId;
       final draftId = state.pendingDraftId!;
+      if (accountId == null) {
+        // Cannot delete without owning account; surface failure and
+        // keep composer open (USER_FLOW §6).
+        emit(
+          state.copyWith(discardFailure: 'Cannot discard: no owning account'),
+        );
+        return;
+      }
       try {
-        if (accountId != null) {
-          await _client.deleteDraft(accountId: accountId, id: draftId);
-        }
+        await _client.deleteDraft(accountId: accountId, id: draftId);
       } on AppFailure catch (failure) {
         if (emit.isDone) return;
         // Surface the failure so the user knows the draft was not

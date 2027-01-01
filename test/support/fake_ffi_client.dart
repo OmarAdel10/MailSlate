@@ -2,9 +2,8 @@ import 'dart:async';
 
 import 'package:mailslate/core/ffi/client.dart';
 import 'package:mailslate/core/failures/failures.dart';
-// Test-only import of the generated search API: constructs the canned
-// result without touching [RustLib].
 import 'package:mailslate/src/rust/api/search.dart' as rust_search;
+import 'package:mailslate/src/rust/api/drafts.dart' as rust_drafts;
 
 const SearchHit _defaultSearchHit = SearchHit(messageId: 1, accountId: 42);
 
@@ -44,172 +43,175 @@ class FakeFfiClient extends FfiClient {
     this.searchFailure,
     this.searchThrow,
     this.searchGate,
+    this.loadedDraft,
+    this.shouldFailDraft = false,
+    this.saveDraftResult = 1,
+    this.sendDraftResult = 2,
+    this.deleteDraftError,
   });
 
-  /// Returned by [daemonStatus] when [statusFailure] is null.
-  DaemonStatus status;
+  // Draft configuration parameters.
+  final rust_drafts.DraftPayload? loadedDraft;
+  final bool shouldFailDraft;
+  final int saveDraftResult;
+  final int sendDraftResult;
+  final Exception? deleteDraftError;
 
-  /// Returned by [startDaemon] and [ping] when no failure is set.
-  PingInfo pingResult;
+  DraftPayload? _loadedDraft;
+  bool _shouldFailDraft = false;
+  int _saveDraftResult = 1;
+  int _sendDraftResult = 2;
+  Exception? _deleteDraftError;
 
-  /// When set, [startDaemon] throws it.
-  AppFailure? startFailure;
+  @override
+  Future<int> saveDraft({
+    required int accountId,
+    required String subject,
+    required List<String> to,
+    required List<String> cc,
+    required List<String> bcc,
+    required String body,
+    int? draftId,
+  }) async {
+    saveDraftCalls += 1;
+    lastSaveDraftAccountId = accountId;
+    if (_shouldFailDraft) throw UnexpectedFailure(message: 'save failed');
+    return _saveDraftResult;
+  }
 
-  /// When set, [daemonStatus] throws it.
-  AppFailure? statusFailure;
+  @override
+  Future<DraftPayload?> loadDraft({
+    required int accountId,
+    required int id,
+  }) async {
+    loadDraftCalls += 1;
+    lastLoadDraftAccountId = accountId;
+    lastLoadDraftId = id;
+    if (_shouldFailDraft) throw UnexpectedFailure(message: 'load failed');
+    return _loadedDraft;
+  }
 
-  /// When set, [daemonStatus] throws it (any object, for generic catches).
-  Object? statusThrow;
+  @override
+  Future<void> deleteDraft({required int accountId, required int id}) async {
+    deleteDraftCalls += 1;
+    lastDeleteDraftAccountId = accountId;
+    lastDeleteDraftId = id;
+    if (_deleteDraftError != null) throw _deleteDraftError!;
+  }
 
-  /// Returned by [daemonLogDir].
-  String logDir;
+  @override
+  Future<int> sendDraft({
+    required int accountId,
+    required String subject,
+    required List<String> to,
+    required List<String> cc,
+    required List<String> bcc,
+    required String body,
+    int? draftId,
+    String? idempotencyKey,
+  }) async {
+    sendDraftCalls += 1;
+    lastSendDraftAccountId = accountId;
+    lastSendDraftId = draftId;
+    lastSendDraftIdempotencyKey = idempotencyKey;
+    if (_shouldFailDraft) throw UnexpectedFailure(message: 'send failed');
+    return _sendDraftResult;
+  }
 
-  /// Builds the stream returned by [FfiClient.events]; fresh per call,
-  /// like the real bridge (each `appEvents()` call dials a new Rust sink).
-  Stream<AppEvent> Function() eventStream;
+  @override
+  Future<List<DraftSummary>> listDrafts({required int accountId}) async {
+    listDraftsCalls += 1;
+    return const [];
+  }
+
+  int saveDraftCalls = 0;
+  int loadDraftCalls = 0;
+  int deleteDraftCalls = 0;
+  int sendDraftCalls = 0;
+  int listDraftsCalls = 0;
+
+  int? lastSaveDraftAccountId;
+  int? lastLoadDraftAccountId;
+  int? lastLoadDraftId;
+  int? lastDeleteDraftAccountId;
+  int? lastDeleteDraftId;
+  int? lastSendDraftAccountId;
+  int? lastSendDraftId;
+  String? lastSendDraftIdempotencyKey;
+
+  /// For backward compatibility with compose_bloc_test.dart's FakeFfiClient.
+  DraftPayload get savedDraft =>
+      _loadedDraft ??
+      DraftPayload(
+        id: _saveDraftResult,
+        accountId: lastSaveDraftAccountId ?? 1,
+        subject: '',
+        body: '',
+        to: const [],
+        cc: const [],
+        bcc: const [],
+      );
+
+  /// For backward compatibility with compose_bloc_test.dart's FakeFfiClient.
+  Exception? get deleteError => _deleteDraftError;
 
   static Stream<AppEvent> _emptyEvents() => const Stream<AppEvent>.empty();
 
-  /// Canned [FfiClient.listAccounts] result.
+  DaemonStatus status;
+  PingInfo pingResult;
+  AppFailure? startFailure;
+  AppFailure? statusFailure;
+  Object? statusThrow;
+  String logDir;
+  Stream<AppEvent> Function() eventStream;
   List<AccountSummary> accounts;
-
-  /// When set, every accounts call throws it.
   AppFailure? accountsFailure;
-
-  /// When set, [listAccounts] throws it after the failure check.
   Object? listAccountsError;
-
-  /// Returned by [FfiClient.addImapAccount] when [addImapFailure] is null.
   int addImapResult;
-
-  /// When set, [FfiClient.addImapAccount] throws it.
   AppFailure? addImapFailure;
-
-  /// Returned by [FfiClient.startOauth] when [startOauthFailure] is null.
   String oauthUrl;
-
-  /// When set, [FfiClient.startOauth] throws it.
   AppFailure? startOauthFailure;
-
-  /// Returned by [FfiClient.startReauth] when [reauthFailure] is null.
   String reauthUrl;
-
-  /// When set, [FfiClient.startReauth] throws it.
   AppFailure? reauthFailure;
-
-  /// When set, [FfiClient.startReauth] throws it (any object, for generic
-  /// catches).
   Object? reauthThrow;
-
-  /// Returned by [FfiClient.completeOauthAccount] when null failure.
   int completeOauthResult;
-
-  /// When set, [FfiClient.completeOauthAccount] throws it.
   AppFailure? completeOauthFailure;
-
-  /// Returned by [FfiClient.testConnection] when null failure.
   ConnectionTest testConnectionResult;
-
-  /// When set, [FfiClient.testConnection] throws it.
   AppFailure? testConnectionFailure;
-
-  /// When set, [FfiClient.abortOauthAccount] throws it.
   AppFailure? abortOauthFailure;
-
-  /// Returned by [FfiClient.search] when [searchFailure] is null.
   rust_search.SearchResult searchResult;
-
-  /// When set, [FfiClient.search] throws it.
   AppFailure? searchFailure;
-
-  /// When set, [FfiClient.search] throws it (any object, for generic
-  /// catches that route to the bloc's fallback message).
   Object? searchThrow;
-
-  /// When set, [FfiClient.search] parks until the gate completes, so
-  /// widget tests can observe the loading state.
   Completer<void>? searchGate;
-
-  /// When set, [FfiClient.search] throws it after the [searchGate]
-  /// completes, so tests can fail an in-flight call after a clear.
   AppFailure? searchFailureAfterGate;
-
-  /// When set, [FfiClient.search] throws it after the [searchGate]
-  /// completes (any object, for the generic catch arm).
   Object? searchThrowAfterGate;
-
-  /// When non-empty, each [FfiClient.search] call parks on its own
-  /// completer, consumed in call order; lets tests resolve calls in
-  /// inverted completion order. Falls back to [searchGate] when empty.
   final List<Completer<void>> searchGates = [];
-
-  /// How often [FfiClient.search] was called.
   int searchCalls = 0;
-
-  /// Captured [FfiClient.search] arguments.
   int? lastSearchAccountId;
   String? lastSearchQuery;
-
-  /// How often [FfiClient.listAccounts] was called.
   int listAccountsCalls = 0;
-
-  /// How often [FfiClient.addImapAccount] was called.
   int addImapCalls = 0;
-
-  /// How often [FfiClient.startOauth] was called.
   int startOauthCalls = 0;
-
-  /// How often [FfiClient.startReauth] was called.
   int reauthCalls = 0;
-
-  /// How often [FfiClient.completeOauthAccount] was called.
   int completeOauthCalls = 0;
-
-  /// How often [FfiClient.updateAccount] was called.
   int updateCalls = 0;
-
-  /// How often [FfiClient.removeAccount] was called.
   int removeCalls = 0;
-
-  /// Captured [FfiClient.addImapAccount] arguments.
   ImapDraft? lastAddDraft;
   String? lastAddPassword;
-
-  /// Captured [FfiClient.startOauth] provider.
   String? lastOauthProvider;
-
-  /// Captured [FfiClient.startReauth] account id.
   int? lastReauthId;
-
-  /// Captured [FfiClient.completeOauthAccount] arguments.
   String? lastCompleteDisplayName;
   String? lastCompleteEmail;
   String? lastCompleteColor;
-
-  /// Captured [FfiClient.updateAccount] arguments.
   int? lastUpdateId;
   AccountPatch? lastPatch;
-
-  /// Captured [FfiClient.removeAccount] argument.
   int? lastRemoveId;
-
-  /// How often [FfiClient.testConnection] was called.
   int testConnectionCalls = 0;
-
-  /// How often [FfiClient.abortOauthAccount] was called.
   int abortCalls = 0;
-
-  /// Captured [FfiClient.testConnection] arguments.
   ImapDraft? lastTestDraft;
   String? lastTestPassword;
-
-  /// How often [startDaemon] was called.
   int startCalls = 0;
-
-  /// How often [daemonStatus] was called.
   int statusCalls = 0;
-
-  /// When set, [daemonStatus] parks until the gate completes.
   Completer<void>? statusGate;
 
   @override

@@ -500,17 +500,18 @@ mod tests {
 
         // Seed a second account.
         let mut conn2 = open_rw(&db_path).expect("open rw");
-        conn2.execute(
-            "INSERT INTO accounts(
+        conn2
+            .execute(
+                "INSERT INTO accounts(
                 id, display_name, email, provider, imap_host, imap_port,
                 imap_security, smtp_host, smtp_port, smtp_security,
                 auth_type, created_at
              ) VALUES (?1, 'Two', 'two@example.com', 'imap',
                 'imap.example.com', 993, 'tls',
                 'smtp.example.com', 465, 'tls', 'password', 0)",
-            [2],
-        )
-        .expect("seed account 2");
+                [2],
+            )
+            .expect("seed account 2");
         drop(conn2);
 
         let id = save_draft(

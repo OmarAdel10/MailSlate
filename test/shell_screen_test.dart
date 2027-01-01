@@ -9,6 +9,7 @@ import 'package:mailslate/core/di/di.dart';
 import 'package:mailslate/core/failures/failures.dart';
 import 'package:mailslate/core/ffi/client.dart';
 import 'package:mailslate/core/theme/theme.dart';
+
 import 'package:mailslate/features/shell/app_events_bloc.dart';
 import 'package:mailslate/features/shell/shell_screen.dart';
 
@@ -39,6 +40,24 @@ AccountSummary _account(
     syncWindowDays: 365,
   );
 }
+
+const _workAccount = AccountSummary(
+  id: 1,
+  displayName: 'Work',
+  email: 'work@example.com',
+  provider: 'imap',
+  authType: 'password',
+  syncWindowDays: 30,
+);
+
+const _personalAccount = AccountSummary(
+  id: 2,
+  displayName: 'Personal',
+  email: 'personal@example.com',
+  provider: 'imap',
+  authType: 'password',
+  syncWindowDays: 30,
+);
 
 void main() {
   setUp(getIt.reset);
@@ -783,11 +802,13 @@ void main() {
     await tester.pumpWidget(shell(client));
     await tester.pumpAndSettle();
 
+    // Open search via Ctrl+F
     await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
     await tester.sendKeyDownEvent(LogicalKeyboardKey.keyF);
     await tester.sendKeyUpEvent(LogicalKeyboardKey.keyF);
     await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
     await tester.pumpAndSettle();
+
     expect(find.byKey(const Key('shell-search-screen')), findsOneWidget);
 
     await tester.tap(find.byKey(const Key('search-close')));
